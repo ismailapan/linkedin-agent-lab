@@ -56,7 +56,7 @@ session = BrowserSession()
 def _log(tool_name: str, args: dict, result: str):
     LOG_FILE.parent.mkdir(exist_ok=True)
     with LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"t": time.strftime("%H:%M:%S"), "tool": tool_name,
+        f.write(json.dumps({"d": time.strftime("%Y-%m-%d"), "t": time.strftime("%H:%M:%S"), "tool": tool_name,
                             "args": args, "result": result[:MAX_LOG]}, ensure_ascii=False) + "\n")
 
 
