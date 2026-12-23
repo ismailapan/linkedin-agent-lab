@@ -15,6 +15,16 @@ Kullanim:
       [--takip-edilen https://www.linkedin.com/in/<takip ettigin, bagli olmadigin biri>]
       [--begenilen-gonderi https://www.linkedin.com/feed/update/urn:li:activity:<...>]
 
+Kesif modu icin (sirketler; profil/mesaj sayfalari ACILMAZ, hicbir seye tiklanmaz):
+  python inspect_pages.py --sirket-arama "teknoloji"
+      [--sirket https://www.linkedin.com/company/<takip ettigin bir sirket>/]
+      [--sirket https://www.linkedin.com/company/<takip etmedigin bir sirket>/]
+  ya da filtreli arama: tarayicida Konum/Sektor/Sirket buyuklugu secip adresi kopyala
+  (keywords= kismini silebilirsin):
+  python inspect_pages.py --sirket-arama-url "https://www.linkedin.com/search/results/companies/?companyHqGeo=..."
+  -> inspect_output/sirket_yapisi.json. Sirket kartlarinin METIN satirlari da kaydedilir
+     (sektor, konum, takipci/calisan sayisi gibi herkese acik sirket bilgileri).
+
 Not: mesaj penceresini acmak, o kisiden gelen okunmamis mesajlari "okundu" yapabilir.
 """
 import argparse
@@ -22,6 +32,8 @@ import asyncio
 import json
 import re
 from pathlib import Path
+
+from urllib.parse import parse_qs, quote, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
@@ -90,6 +102,68 @@ DUMP_JS = r"""
   return out;
 }
 """
+
+
+# Sirket arama sonuclarindaki kartlar: her sirket icin adres, kart satirlari ve karttaki butonlar.
+# Sirket bilgisi herkese acik oldugu icin satir metinleri kaydedilir (kisi kartlari bu betikte okunmaz).
+COMPANY_CARDS_JS = r"""
+(maxCards) => {
+  const root = document.querySelector('main') || document.body;
+  const short = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const seen = new Set(), cards = [];
+  for (const a of root.querySelectorAll('a[href*="/company/"]')) {
+    const url = a.href.split(/[?#]/)[0].replace(/\/$/, '').replace(/^https:\/\/www\.linkedin\.com/, '');
+    if (seen.has(url) || a.closest('aside')) continue;   // yan sutun (reklam/oneri) kartlari degil
+    let card = a.closest('li,[role=listitem]');
+    if (!card) { card = a; for (let i = 0; i < 8 && card.parentElement && card.innerText.length < 60; i++) card = card.parentElement; }
+    seen.add(url);
+    const lines = card.innerText.split('\n').map(l => short(l, 120)).filter(Boolean).slice(0, 12);
+    const buttons = [...card.querySelectorAll('button,[role=button]')].slice(0, 4)
+      .map(b => ({ text: short(b.innerText, 40), label: short(b.getAttribute('aria-label'), 140) }));
+    cards.push({ url, lines, buttons, card: card.tagName.toLowerCase() + (card.getAttribute('role') ? `[${card.getAttribute('role')}]` : '') });
+    if (cards.length >= maxCards) break;
+  }
+  return cards;
+}
+"""
+
+# Sirket sayfasinin ust bolumu (ad, sektor, konum, takipci/calisan): ilk section'in satirlari
+COMPANY_TOP_JS = r"""
+() => {
+  const sec = document.querySelector('main section') || document.querySelector('main');
+  return sec ? sec.innerText.split('\n').map(l => l.replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 15) : [];
+}
+"""
+
+
+async def inspect_companies(page, keywords: str | None, company_urls: list[str],
+                            search_url: str | None = None) -> dict:
+    """Sirket aramasi ve sirket sayfalari. Sadece acar, kaydirir ve okur; hicbir seye tiklamaz."""
+    session.page = page
+    results, notes = {}, {}
+    if keywords and not search_url:
+        search_url = f"https://www.linkedin.com/search/results/companies/?keywords={quote(keywords)}"
+    if search_url:
+        problem = await _goto(search_url, 3000)
+        if problem:
+            notes["7_sirket_arama"] = problem
+        else:
+            await _scroll(page, 2)
+            dump = await _dump(page)
+            dump["istenen_adres"] = search_url
+            dump["acilan_adres"] = page.url  # arama adresinde kisisel bilgi yok, sadece filtreler
+            dump["kartlar"] = await page.evaluate(COMPANY_CARDS_JS, 12)
+            results["7_sirket_arama"] = dump
+    for i, url in enumerate(company_urls, 1):
+        name = f"8_sirket_sayfasi_{i}"
+        problem = await _goto(url, 3000)
+        if problem:
+            notes[name] = problem
+            continue
+        dump = await _dump(page)
+        dump["ust_bolum"] = await page.evaluate(COMPANY_TOP_JS)
+        results[name] = dump
+    return {"notlar": notes, "sayfalar": results}
 
 
 def _names_from_title(title: str) -> list[str]:
@@ -194,12 +268,38 @@ async def inspect(page, connected: str, followed: str | None, liked_post: str | 
     return {"notlar": notes, "sayfalar": _mask(results, names), "maskelenen_ad_sayisi": len(names)}
 
 
+SEARCH_FILTERS = ("keywords", "companyHqGeo", "companySize", "industryCompanyVertical")
+
+
+def _search_filters(url: str) -> dict:
+    """Arama adresindeki filtre parametreleri: {'companySize': '["G","H","I"]', ...}."""
+    query = parse_qs(urlsplit(url).query)
+    return {k: query[k][0] for k in SEARCH_FILTERS if k in query}
+
+
 def _summary(report: dict) -> list[str]:
     """Konsola kisa ozet: sayfa basina oge sayisi ve aranan butonlarin bulunup bulunmadigi."""
     keys = {"takip": r"takip|follow", "begeni/tepki": r"tepki|beğen|react|like",
             "mesaj": r"mesaj|message", "yazi alani": r"^$", "gonder": r"gönder|send"}
     lines = []
     for name, dump in report["sayfalar"].items():
+        if "kartlar" in dump:
+            lines.append(f"{name}: {len(dump['kartlar'])} sirket karti")
+            if dump.get("istenen_adres"):
+                want, got = _search_filters(dump["istenen_adres"]), _search_filters(dump["acilan_adres"])
+                lines.append(f"   filtreler: {got or 'yok'}")
+                if want != got:
+                    lines.append(f"   [!] LinkedIn filtreleri degistirdi; istenen: {want}")
+            for n, c in enumerate(dump["kartlar"][:10], 1):
+                lines.append(f"   {n:>2}. {c['url']} | " + " / ".join(c["lines"][:6]))
+                if n <= 3:
+                    lines += [f"       buton: {b['text']!r} etiket: {b['label']!r}" for b in c["buttons"]]
+        if "ust_bolum" in dump:
+            lines.append(f"{name}: {dump['url']} | " + " / ".join(dump["ust_bolum"][:8]))
+            follow = [i for f in dump["frames"] for i in f["items"] if i.get("kind") == "oge"
+                      and re.search(r"takip|follow", f"{i.get('text', '')} {i.get('label', '')}", re.I)
+                      and "aside" not in i.get("region", "")]
+            lines += [f"   takip ogesi: {i.get('text')!r} etiket: {i.get('label')!r} bolge: {i.get('region', '')[:60]}" for i in follow[:4]]
         items = [i for f in dump["frames"] for i in f["items"]]
         found = []
         for key, rx in keys.items():
@@ -215,27 +315,52 @@ def _summary(report: dict) -> list[str]:
 
 async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--baglanti", required=True, help="1. derece baglantinin profil adresi")
+    ap.add_argument("--baglanti", help="1. derece baglantinin profil adresi")
     ap.add_argument("--takip-edilen", help="takip ettigin ama bagli olmadigin birinin profil adresi")
     ap.add_argument("--begenilen-gonderi", help="daha once begendigin bir gonderinin adresi")
+    ap.add_argument("--sirket-arama", help="sirket aramasi icin kelime, ornegin 'teknoloji'")
+    ap.add_argument("--sirket-arama-url", help="filtreli sirket aramasinin tam adresi (tarayicidan kopyala)")
+    ap.add_argument("--sirket", action="append", default=[], help="sirket sayfasi adresi (en fazla 3 kez)")
     args = ap.parse_args()
-    for url in filter(None, [args.baglanti, args.takip_edilen, args.begenilen_gonderi]):
+    if not (args.baglanti or args.sirket_arama or args.sirket_arama_url or args.sirket):
+        ap.error("--baglanti ya da --sirket-arama / --sirket-arama-url / --sirket verilmeli")
+    if args.sirket_arama and args.sirket_arama_url:
+        ap.error("--sirket-arama ile --sirket-arama-url birlikte verilemez")
+    if args.baglanti and (args.sirket_arama or args.sirket_arama_url or args.sirket):
+        ap.error("--baglanti ile sirket secenekleri ayri calistirilir")
+    if args.sirket_arama_url and not args.sirket_arama_url.startswith(
+            "https://www.linkedin.com/search/results/companies/"):
+        ap.error("--sirket-arama-url https://www.linkedin.com/search/results/companies/ ile baslamali")
+    if args.baglanti is None and (args.takip_edilen or args.begenilen_gonderi):
+        ap.error("--takip-edilen ve --begenilen-gonderi sadece --baglanti ile kullanilir")
+    if len(args.sirket) > 3:
+        ap.error("en fazla 3 --sirket verilebilir")
+    for url in filter(None, [args.baglanti, args.takip_edilen, args.begenilen_gonderi, *args.sirket]):
         if not _allowed_url(url):
             ap.error(f"izin verilmeyen adres: {url} (https://www.linkedin.com/... olmali)")
+    for url in args.sirket:
+        if "/company/" not in url:
+            ap.error(f"sirket adresi degil: {url} (https://www.linkedin.com/company/... olmali)")
 
     await session.start()
     try:
-        report = await inspect(session.page, args.baglanti, args.takip_edilen, args.begenilen_gonderi)
+        if args.baglanti:
+            report = await inspect(session.page, args.baglanti, args.takip_edilen, args.begenilen_gonderi)
+            out = OUT_DIR / "sayfa_yapisi.json"
+        else:
+            report = await inspect_companies(session.page, args.sirket_arama, args.sirket,
+                                             args.sirket_arama_url)
+            out = OUT_DIR / "sirket_yapisi.json"
     finally:
         await session.stop()
 
     OUT_DIR.mkdir(exist_ok=True)
-    out = OUT_DIR / "sayfa_yapisi.json"
     out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     print("\n".join(_summary(report)))
     for name, note in report["notlar"].items():
         print(f"[NOT] {name}: {note}")
-    print(f"\nKaydedildi: {out}  (gonderi ve mesaj metinleri yok, incelenen kisilerin adlari maskeli)")
+    print(f"\nKaydedildi: {out}  (gonderi ve mesaj metinleri yok, incelenen kisilerin adlari maskeli;"
+          " sirket kartlarinin herkese acik satirlari var)")
 
 
 if __name__ == "__main__":
