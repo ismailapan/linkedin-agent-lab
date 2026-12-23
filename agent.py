@@ -7,9 +7,11 @@ taslagi cikarir; plani kod denetler, sen bir kez onaylarsin, sonra sabit islemle
   python agent.py "https://www.linkedin.com/in/<kisi> gecen haftaki etkinlik icin tesekkur mesaji gonder"
   python agent.py "https://www.linkedin.com/company/<sirket>/ sayfasini takip et" [--dry-run]
 
-Kesif modu (komutta adres yoksa; su an sadece adi verilen TEK sirketi takip etme):
+Kesif modu (komutta adres yoksa; su an sirket takibi):
   python agent.py "Ravelos'u takip et" [--dry-run]
-  -> model sirket adini cikarir, kod tek bir sirket aramasi yapar, karti secer, sen onaylarsin.
+  python agent.py "Istanbul'daki 2 buyuk teknoloji sirketini takip et" [--dry-run]
+  -> model hedefi cikarir, kod TEK bir sirket aramasi yapar (filtreler kesif_ayarlari.json'dan),
+     sirketleri secer, sen bir kez onaylarsin (e / h / "2,3 hariç").
 
 Serbest mod (eski agent: arama, sayfa okuma; tiklama her seferinde ayri onayla):
   python agent.py --serbest "Data Scientist Konya aramasi yap, ilk 3 kisiyi listele"
@@ -30,13 +32,14 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 from playwright.async_api import Error as PlaywrightError
 
-from actions import LinkedInUyari, view_company, view_profile
-from browser_tools import ALL_TOOLS, READ_ONLY_TOOLS, session
-from discovery import (Hedef, Secim, card_record, cards_for_model, decide, format_discovery, match_by_name,
-                       search_companies)
+from actions import DAILY_LIMITS, LinkedInUyari, Result, _done_today, follow_company, view_company, view_profile
+from browser_tools import ALL_TOOLS, READ_ONLY_TOOLS, _log, session
+from discovery import (MAX_COMPANIES, Eleme, Hedef, Secim, Selection, build_criteria, card_record, cards_for_model,
+                       decide, format_criteria_plan, format_discovery, load_settings, match_by_name,
+                       parse_exclusions, search_companies, select_companies, settings_for_prompt)
 from planner import (MAX_DRAFT, URL_RX, Plan, check_company_plan, check_plan, execute, extract_urls,
                      format_plan)
-from prompts import KESIF_PROMPT, PLANNER_PROMPT, SECIM_PROMPT, build_system_prompt
+from prompts import ELEME_PROMPT, KESIF_PROMPT, PLANNER_PROMPT, SECIM_PROMPT, build_system_prompt
 
 RUNS_FILE = Path("logs/runs.jsonl")
 
@@ -234,92 +237,43 @@ async def _approve_company(numbers: set[int], allow_yes: bool):
 
 
 async def run_discovery(command: str, dry_run: bool):
-    """Kesif modu, ilk dilim: adi verilen TEK sirketi takip etme.
-    Model komuttan hedefi cikarir -> kod TEK bir sirket aramasi yapar (ilk sayfa) -> ad birebir eslesirse kod,
-    eslesmezse model kart secer -> kod denetler -> tek onay -> follow_company."""
+    """Kesif modu (komutta adres yok). Model komutu hedef tanimina cevirir, sonra hedef turune gore:
+    - adi_verilen_sirket : tek sirket aramasi -> kart secimi -> tek onay -> follow_company
+    - olcute_gore_sirket : tek filtreli sirket aramasi -> model eler -> kod secer -> tek onay -> sirket sirket takip
+    Diger komutlar henuz desteklenmiyor (tarayici acilmaz)."""
     load_dotenv()
     model_name = os.getenv("MODEL", "anthropic:claude-haiku-5-5")
     llm = init_chat_model(model_name, max_tokens=4000)
+    settings = load_settings()
     started = time.time()
     record = {"mode": "kesif", "model": model_name, "task": command, "dry_run": dry_run,
               "status": "yarida kesildi", "input_tokens": 0, "output_tokens": 0}
     print(f"[KOMUT] {command}")
     try:
-        hedef, err = await _structured(llm, Hedef, KESIF_PROMPT, f"Komut: {command}", record)
+        prompt = KESIF_PROMPT.replace("{ayarlar}", settings_for_prompt(settings))
+        hedef, err = await _structured(llm, Hedef, prompt, f"Komut: {command}", record)
         if hedef is None:
             record["status"] = f"hedef cikarilamadi: {_short(err, 200)}"
             print(f"[HATA] Komut anlasilamadi: {_short(err, 200)}")
             return
+        record["hedef"] = hedef.model_dump(exclude={"anlasilan", "notlar"}, exclude_none=True)
         name = " ".join((hedef.sirket_adi or "").split())
-        record["hedef"] = {"tur": hedef.tur, "sirket_adi": name, "islemler": hedef.islemler}
-        if hedef.tur != "adi_verilen_sirket" or not name or len(name) > 80 or URL_RX.search(name):
+        if hedef.tur == "adi_verilen_sirket" and name and len(name) <= 80 and not URL_RX.search(name):
+            await _named_company(llm, command, hedef, name, dry_run, record)
+        elif hedef.tur == "olcute_gore_sirket":
+            await _criteria_companies(llm, hedef, settings, dry_run, record)
+        else:
             record["status"] = "desteklenmeyen kesif"
             print(f"[KESIF] Anlaşılan: {hedef.anlasilan}")
-            print("Bu tür komut henüz desteklenmiyor. Adres vermeden şu an yalnızca adı verilen TEK bir "
-                  "şirketi takip etme çalışıyor (örnek: \"Ravelos'u takip et\"). Hiçbir sayfa açılmadı.")
+            print("Bu tür komut henüz desteklenmiyor. Adres vermeden şu an çalışanlar: adı verilen TEK bir şirketi "
+                  "takip etme (\"Ravelos'u takip et\") ve ölçüte göre şirket bulup takip etme (\"İstanbul'daki 2 "
+                  "büyük teknoloji şirketini takip et\"). Hiçbir sayfa açılmadı.")
             for n in hedef.notlar:
                 print(f"  - {n}")
-            return
-
-        print(f"[KESIF] Anlaşılan: {hedef.anlasilan} | aranacak şirket: {name}")
-        await session.start()
-        cards = await search_companies(session.page, name)
-        record["arama"] = {"kelime": name, "kart_sayisi": len(cards)}
-        if not cards:
-            record["status"] = "sonuc yok"
-            print(f"[SONUC YOK] '{name}' için şirket bulunamadı. Arama genişletilmedi; adı kontrol et.")
-            return
-
-        exact = match_by_name(name, cards)
-        sel = None
-        if len(exact) != 1:   # tek birebir eslesme yoksa model TUM kartlari gorur (birebir olanlar isaretli)
-            sel, _ = await _structured(
-                llm, Secim, SECIM_PROMPT,
-                f"Istenen sirket: {name}\nKomut: {command}\n<kartlar>\n{cards_for_model(cards, exact)}\n</kartlar>",
-                record)
-        choice = decide(cards, exact, sel)
-        if choice is None:
-            record["status"] = "uygun sirket yok"
-            reason = sel.gerekce.strip().rstrip(".") if sel and sel.gerekce else ""
-            print(f"[SONUC YOK] Aramada '{name}' ile eşleşen bir şirket seçilemedi{': ' + reason if reason else ''}. Bulunanlar:")
-            for c in cards[:5]:
-                print(f"  {c.no}. {c.summary()}  {c.url}")
-            print("Şirketin tam adıyla ya da sayfa adresiyle (/company/...) tekrar çalıştır.")
-            return
-
-        plan = Plan(anlasilan=hedef.anlasilan, islemler=hedef.islemler, mesaj=None, notlar=hedef.notlar)
-        checked = check_company_plan(plan, choice.card.following if choice.card else None, dry_run)
-        record.update(eslesme=choice.how, adaylar=[c.no for c in choice.candidates], plan=checked.steps,
-                      dropped=checked.dropped, secen="kod" if choice.how.startswith("ad birebir aynı") else
-                      "model" if choice.card else "belirsiz")
-        if choice.card:
-            record["secim"] = card_record(choice.card)
-        print(format_discovery(choice, hedef.anlasilan, checked, dry_run))
-        if not checked.steps:
-            record["status"] = "yapilacak islem yok"
-            return
-        answer = await _approve_company({c.no for c in choice.candidates}, allow_yes=not choice.ambiguous)
-        if answer is None:
-            record["status"] = "reddedildi"
-            print("Plan reddedildi; hiçbir işlem yapılmadı.")
-            return
-        chosen = choice.card
-        if answer != "e":   # kullanici numarayla secti: o kartin durumuna gore plan yeniden denetlenir
-            chosen = next(c for c in choice.candidates if c.no == answer)
-            checked = check_company_plan(plan, chosen.following, dry_run)
-            record.update(secim=card_record(chosen), secen="kullanici", plan=checked.steps, dropped=checked.dropped)
-            print(f"[SECIM] {chosen.no}. {chosen.name} ({chosen.location or 'merkez yok'}) seçildi.")
-            if not checked.steps:
-                record["status"] = "yapilacak islem yok"
-                print("Yapılacak işlem yok: " + "; ".join(checked.dropped))
-                return
-        results = await execute(session.page, chosen.url, None, checked, dry_run, "company")
-        record["results"] = [[step, r.status] for step, r in results]
-        record["status"] = "durdu" if any(r.status == "durdu" for _, r in results) else "tamamlandi"
     except LinkedInUyari as e:
         record["status"] = f"durdu: {_short(e, 200)}"
         print(f"[DUR] {e}")
-    except RuntimeError as e:   # arama sayfasi acilamadi vb.
+    except RuntimeError as e:   # arama sayfasi acilamadi, filtreler degisti vb.
         record["status"] = f"yapilamadi: {_short(e, 200)}"
         print(f"[YAPILAMADI] {e}")
     except Exception as e:
@@ -330,6 +284,165 @@ async def run_discovery(command: str, dry_run: bool):
             await session.stop()   # baslamamis oturumda bir sey yapmaz
         finally:
             _save_record(record, started)
+
+
+async def _named_company(llm, command: str, hedef, name: str, dry_run: bool, record: dict):
+    """Adi verilen TEK sirket: arama -> (kod | model | kullanici) secim -> tek onay -> follow_company."""
+    print(f"[KESIF] Anlaşılan: {hedef.anlasilan} | aranacak şirket: {name}")
+    await session.start()
+    cards = await search_companies(session.page, name)
+    record["arama"] = {"kelime": name, "kart_sayisi": len(cards)}
+    if not cards:
+        record["status"] = "sonuc yok"
+        print(f"[SONUC YOK] '{name}' için şirket bulunamadı. Arama genişletilmedi; adı kontrol et.")
+        return
+
+    exact = match_by_name(name, cards)
+    sel = None
+    if len(exact) != 1:   # tek birebir eslesme yoksa model TUM kartlari gorur (birebir olanlar isaretli)
+        sel, _ = await _structured(
+            llm, Secim, SECIM_PROMPT,
+            f"Istenen sirket: {name}\nKomut: {command}\n<kartlar>\n{cards_for_model(cards, exact)}\n</kartlar>",
+            record)
+    choice = decide(cards, exact, sel)
+    if choice is None:
+        record["status"] = "uygun sirket yok"
+        reason = sel.gerekce.strip().rstrip(".") if sel and sel.gerekce else ""
+        print(f"[SONUC YOK] Aramada '{name}' ile eşleşen bir şirket seçilemedi{': ' + reason if reason else ''}. Bulunanlar:")
+        for c in cards[:5]:
+            print(f"  {c.no}. {c.summary()}  {c.url}")
+        print("Şirketin tam adıyla ya da sayfa adresiyle (/company/...) tekrar çalıştır.")
+        return
+
+    plan = Plan(anlasilan=hedef.anlasilan, islemler=hedef.islemler, mesaj=None, notlar=hedef.notlar)
+    checked = check_company_plan(plan, choice.card.following if choice.card else None, dry_run)
+    record.update(eslesme=choice.how, adaylar=[c.no for c in choice.candidates], plan=checked.steps,
+                  dropped=checked.dropped, secen="kod" if choice.how.startswith("ad birebir aynı") else
+                  "model" if choice.card else "belirsiz")
+    if choice.card:
+        record["secim"] = card_record(choice.card)
+    print(format_discovery(choice, hedef.anlasilan, checked, dry_run))
+    if not checked.steps:
+        record["status"] = "yapilacak islem yok"
+        return
+    answer = await _approve_company({c.no for c in choice.candidates}, allow_yes=not choice.ambiguous)
+    if answer is None:
+        record["status"] = "reddedildi"
+        print("Plan reddedildi; hiçbir işlem yapılmadı.")
+        return
+    chosen = choice.card
+    if answer != "e":   # kullanici numarayla secti: o kartin durumuna gore plan yeniden denetlenir
+        chosen = next(c for c in choice.candidates if c.no == answer)
+        checked = check_company_plan(plan, chosen.following, dry_run)
+        record.update(secim=card_record(chosen), secen="kullanici", plan=checked.steps, dropped=checked.dropped)
+        print(f"[SECIM] {chosen.no}. {chosen.name} ({chosen.location or 'merkez yok'}) seçildi.")
+        if not checked.steps:
+            record["status"] = "yapilacak islem yok"
+            print("Yapılacak işlem yok: " + "; ".join(checked.dropped))
+            return
+    results = await execute(session.page, chosen.url, None, checked, dry_run, "company")
+    record["results"] = [[step, r.status] for step, r in results]
+    record["status"] = "durdu" if any(r.status == "durdu" for _, r in results) else "tamamlandi"
+
+
+async def _approve_list(size: int):
+    """Coklu plan onayi: 'e' -> bos kume (hepsi), '2,4 hariç' -> haric tutulacak plan numaralari, digerleri -> None."""
+    while True:
+        answer = await asyncio.to_thread(
+            _ask, "Bu planı onaylıyor musun? [e: evet / h: hayır / örnek: 2,3 hariç]: ")
+        if answer in ("e", "evet"):
+            return set()
+        if "hari" in answer:
+            nums = parse_exclusions(answer, size)
+            if nums is None:
+                print(f"Anlaşılamadı; numaralar 1-{size} arasında olmalı (örnek: 2,3 hariç).")
+                continue
+            return nums
+        return None
+
+
+async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record: dict):
+    """Olcute gore sirket: TEK filtreli arama (ilk sayfa) -> model eler -> kod secer (Q11/Q27) -> tek onay
+    (e / h / '2,4 hariç') -> sirketler TEK TEK takip edilir; LinkedIn uyarisinda hepsi durur (Q17)."""
+    criteria = build_criteria(hedef, settings)
+    record["arama"] = {"filtreler": criteria.filters, "kelime": criteria.keywords, "istenen": criteria.count}
+    print(f"[KESIF] Anlaşılan: {hedef.anlasilan}")
+    if not criteria.filters and not criteria.keywords:
+        record["status"] = "olcut yok"
+        print("Komutta arama ölçütü (konum, sektör, büyüklük ya da konu) bulunamadı; hiçbir sayfa açılmadı.")
+        return
+    plan = Plan(anlasilan=hedef.anlasilan, islemler=hedef.islemler, mesaj=None, notlar=hedef.notlar)
+    checked = check_company_plan(plan, None, dry_run)   # takip disi islemler ve gunluk sinir burada elenir
+    if "follow" not in checked.steps:
+        record.update(status="yapilacak islem yok", dropped=checked.dropped)
+        print("Yapılacak işlem yok (sayfa açılmadı):")
+        for x in checked.dropped + checked.notes:
+            print(f"  - {x}")
+        return
+
+    for d in criteria.described:
+        print(f"  - {d}")
+    await session.start()
+    cards = await search_companies(session.page, criteria.keywords, criteria.filters)
+    record["arama"]["kart_sayisi"] = len(cards)
+    if not cards:
+        record["status"] = "sonuc yok"
+        print("[SONUC YOK] Aramada şirket çıkmadı. Arama genişletilmedi.")
+        return
+    eleme, _ = await _structured(
+        llm, Eleme, ELEME_PROMPT,
+        f"Olcut: {hedef.anlasilan}\n" + "\n".join(criteria.described) +
+        f"\n<kartlar>\n{cards_for_model(cards)}\n</kartlar>", record)
+
+    left = DAILY_LIMITS["follow_company"] - _done_today("follow_company")
+    limit = MAX_COMPANIES if dry_run else max(left, 0)
+    sel = select_companies(cards, criteria, eleme, limit)
+    notes = list(criteria.notes) + checked.notes
+    if not dry_run and left < criteria.count:
+        notes.append(f"Bugün için {max(left, 0)} şirket takibi hakkı kaldı (sınır {DAILY_LIMITS['follow_company']}).")
+    if len(sel.picked) < criteria.count:
+        notes.append(f"İlk sayfada ölçüte uyan {len(sel.picked)} şirket bulundu; arama genişletilmedi.")
+    record.update(secilenler=[card_record(c) for c in sel.picked], elenenler=[[c.name, why] for c, why in sel.excluded],
+                  atlananlar=[c.name for c in sel.skipped_following], dropped=checked.dropped)
+    show = lambda picked: print(format_criteria_plan(
+        hedef.anlasilan, criteria, len(cards), Selection(picked, sel.skipped_following, sel.excluded, sel.outside,
+                                                         sel.filtered_out), checked.dropped, notes, dry_run))
+    show(sel.picked)
+    if not sel.picked:
+        record["status"] = "yapilacak islem yok"
+        return
+    excluded = await _approve_list(len(sel.picked))
+    if excluded is None:
+        record["status"] = "reddedildi"
+        print("Plan reddedildi; hiçbir işlem yapılmadı.")
+        return
+    picked = [c for i, c in enumerate(sel.picked, 1) if i not in excluded]
+    if excluded:
+        record["haric"] = sorted(excluded)
+        print(f"[ONAY] {len(picked)} şirket kaldı: " + "; ".join(c.name for c in picked))
+    if not picked:
+        record["status"] = "yapilacak islem yok"
+        print("Hepsi hariç tutuldu; hiçbir işlem yapılmadı.")
+        return
+
+    results = []
+    for i, card in enumerate(picked, 1):
+        print(f"\n[ADIM {i}/{len(picked)}] {card.name} sayfasını takip et ...")
+        try:
+            r = await follow_company(session.page, card.url, dry_run=dry_run)
+        except LinkedInUyari as e:
+            _log("kesif", {"url": card.url}, f"durdu: {e}")
+            results.append((card, Result("durdu", str(e))))
+            print(f"[DUR] {e}\nKalan şirketler çalıştırılmadı.")
+            break
+        results.append((card, r))
+        print(f"[{r.status.upper()}] {r.detail}")
+    print("\nSONUÇ:")
+    for card in picked:
+        r = next((r for c, r in results if c is card), None)
+        print(f"  {card.name:<40} {r.status if r else 'calistirilmadi'}")
+    record["results"] = [[c.name, r.status] for c, r in results]
+    record["status"] = "durdu" if any(r.status == "durdu" for _, r in results) else "tamamlandi"
 
 
 async def run_free(task: str, allow_click: bool):

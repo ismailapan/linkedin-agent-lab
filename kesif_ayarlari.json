@@ -1,0 +1,14 @@
+{
+  "_aciklama": "Kesif modu ayarlari. Kimlikler LinkedIn filtresi elle secilip adres cubugundan kopyalanarak eklenir; tahminle eklenmez. 'eslesme': kart merkez satirinda aranacak kelimeler (buyuk/kucuk harf ve Turkce karakter fark etmez).",
+  "konumlar": {
+    "istanbul": {"ad": "İstanbul, Türkiye", "geo": "102424322", "eslesme": ["istanbul"]}
+  },
+  "sektorler": {
+    "teknoloji": {"ad": "Yazılım Geliştirme + BT Hizmetleri ve BT Danışmanlığı + Teknoloji, Bilgi ve İnternet", "kimlikler": ["4", "6", "96"]}
+  },
+  "buyukluk": {
+    "buyuk": {"ad": "1.001+ çalışan", "kodlar": ["G", "H", "I"]}
+  },
+  "varsayilan_sirket_sayisi": 3,
+  "varsayilan_roller": ["Kurucu", "Co-Founder", "CEO", "CTO", "İnsan Kaynakları", "Talent Acquisition"]
+}

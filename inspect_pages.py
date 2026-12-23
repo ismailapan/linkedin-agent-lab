@@ -22,6 +22,10 @@ Kesif modu icin (sirketler; profil/mesaj sayfalari ACILMAZ, hicbir seye tiklanma
   ya da filtreli arama: tarayicida Konum/Sektor/Sirket buyuklugu secip adresi kopyala
   (keywords= kismini silebilirsin):
   python inspect_pages.py --sirket-arama-url "https://www.linkedin.com/search/results/companies/?companyHqGeo=..."
+  Filtre kutusu (sirket aramasinda Konum/Sektor kutusuna yazar, LinkedIn onerisini secer, sonuclari gosterir;
+  kisi ya da sirkete dokunmaz):
+  python inspect_pages.py --filtre-kutusu "Ankara" [--filtre-turu konum|sektor] [--oneri-sayisi 1-3]
+  -> inspect_output/filtre_kutusu_<tur>.json + filtre_<tur>_1..5.png ekran goruntuleri.
   -> inspect_output/sirket_yapisi.json. Sirket kartlarinin METIN satirlari da kaydedilir
      (sektor, konum, takipci/calisan sayisi gibi herkese acik sirket bilgileri).
 
@@ -46,9 +50,10 @@ MAX_ITEMS = 600
 # kapsayicilarini toplar. Kapsayicilarin (gonderi, mesaj, liste ogesi) METNI alinmaz.
 DUMP_JS = r"""
 (maxItems) => {
-  const INTERACTIVE = 'button,a[href],input,textarea,select,[contenteditable="true"],' +
-    '[role=button],[role=link],[role=textbox],[role=menuitem],[role=checkbox],[role=switch],[role=tab]';
-  const CONTAINER = 'dialog,article,[role=dialog],[role=alertdialog],[role=article],[role=menu],' +
+  const INTERACTIVE = 'button,a[href],input,textarea,select,label,[contenteditable="true"],' +
+    '[role=button],[role=link],[role=textbox],[role=menuitem],[role=checkbox],[role=switch],[role=tab],' +
+    '[role=option],[role=combobox],[role=radio]';
+  const CONTAINER = 'dialog,article,fieldset,[role=dialog],[role=alertdialog],[role=article],[role=menu],[role=listbox],' +
     '[data-urn],[data-id],[data-view-name],[componentkey],h1,h2,h3';
   const short = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
   const parentOf = e => e.parentElement ||
@@ -164,6 +169,174 @@ async def inspect_companies(page, keywords: str | None, company_urls: list[str],
         dump["ust_bolum"] = await page.evaluate(COMPANY_TOP_JS)
         results[name] = dump
     return {"notlar": notes, "sayfalar": results}
+
+
+FILTER_CHIP = {"konum": r"^\s*(Konum|Konumlar|Locations?)\s*$", "sektor": r"^\s*(Sektör|Sektörler|Industry|Industries)\s*$"}
+FILTER_CHIP_LABEL = {"konum": r"(filtrele|Filter by).*(Konum|Location)", "sektor": r"(filtrele|Filter by).*(Sektör|Industr)"}
+APPLY_RX = r"^\s*(Sonuçları göster|Show results|Uygula|Apply)\s*$"
+
+# Acik filtre kutusundaki secenekler (oneri listesi, onay kutulari): metin + rol + isaretli mi
+OPTIONS_JS = r"""
+() => {
+  const short = s => (s || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const out = [];
+  for (const e of document.querySelectorAll('[role=option],[role=listbox] li,[role=checkbox],input[type=checkbox],fieldset label,[role=radio]')) {
+    if (!vis(e) || e.closest('header')) continue;
+    out.push({ tag: e.tagName.toLowerCase(), role: e.getAttribute('role') || undefined, text: short(e.innerText || e.value),
+               label: short(e.getAttribute('aria-label')) || undefined, id: e.id || undefined,
+               checked: e.checked ?? e.getAttribute('aria-checked') ?? undefined,
+               forId: e.getAttribute('for') || undefined, selected: e.getAttribute('aria-selected') || undefined });
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+"""
+
+
+async def inspect_filter_box(page, phrase: str, kind: str, picks: int = 1) -> dict:
+    """Sirket aramasinda filtre kutusunu dener; picks > 1 ise ayni kutuda birden fazla oneri secmeyi dener. Sadece arama sayfasindaki filtre ogelerine dokunur; her adimda
+    sayfa dokumu + ekran goruntusu alir. Bir adim olmazsa orada durur ve o ana kadar gorduklerini dondurur."""
+    session.page = page
+    OUT_DIR.mkdir(exist_ok=True)
+    steps, notes = [], {}
+
+    async def snap(name: str, extra: dict | None = None):
+        shot = OUT_DIR / f"filtre_{kind}_{len(steps) + 1}.png"
+        try:
+            await page.screenshot(path=str(shot))
+        except PlaywrightError:
+            shot = None
+        dump = await _dump(page)
+        dump.update({"adim": name, "tam_adres": page.url, "ekran": str(shot) if shot else None,
+                     "secenekler": await page.evaluate(OPTIONS_JS), **(extra or {})})
+        steps.append(dump)
+
+    async def first_visible(loc):
+        for i in range(min(await loc.count(), 15)):
+            el = loc.nth(i)
+            if await el.is_visible() and not await el.evaluate("e => !!e.closest('header')"):
+                return el
+        return None
+
+    problem = await _goto("https://www.linkedin.com/search/results/companies/?origin=FACETED_SEARCH", 3000)
+    if problem:
+        return {"notlar": {"acilis": problem}, "adimlar": steps}
+    await snap("1_arama_sayfasi")
+
+    chip_rx, label_rx = re.compile(FILTER_CHIP[kind]), re.compile(FILTER_CHIP_LABEL[kind], re.I)
+    chip = await first_visible(page.locator("button, [role=button]").filter(has_text=chip_rx))
+    if chip is None:
+        chip = await first_visible(page.get_by_label(label_rx))
+    if chip is None:
+        notes["filtre_dugmesi"] = f"'{kind}' filtre dugmesi bulunamadi"
+        return {"notlar": notes, "adimlar": steps}
+    chip_text = " ".join((await chip.inner_text()).split()) or (await chip.get_attribute("aria-label") or "")
+    await chip.click(timeout=5000)
+    await page.wait_for_timeout(1500)
+    await snap("2_filtre_acildi", {"tiklanan": chip_text})
+
+    # Ust menudeki genel arama kutusuna ASLA yazilmaz (header haric tutulur)
+    box = await first_visible(page.locator("input[type=text], input:not([type]), input[role=combobox], [role=combobox] input"))
+    if box is None:
+        notes["yazi_kutusu"] = "filtre icinde yazi kutusu bulunamadi"
+        return {"notlar": notes, "adimlar": steps}
+    box_info = {k: await box.get_attribute(k) for k in ("placeholder", "aria-label", "role", "id")}
+    await box.click(timeout=5000)
+    await box.press_sequentially(phrase, delay=120)   # oneri listesi tus olaylariyla tetikleniyor olabilir
+    await page.wait_for_timeout(2500)
+    await snap("3_yazildi", {"kutu": box_info})
+
+    # Oneri sirasi: once ifadeyle baslayan, sonra bir kelimesi ifadeyle baslayan, sonra digerleri; esitlikte
+    # LinkedIn'in kendi sirasi ("oyun" -> "Bilgisayar Oyunları", "Mobil Oyun Uygulamaları", ...)
+    fold = lambda t: " ".join(t.replace("İ", "i").replace("I", "ı").lower().split())
+    want = fold(phrase)
+    rules = (("ifadeyle_baslayan", lambda t: fold(t).startswith(want)),
+             ("kelimesi_ifadeyle_baslayan", lambda t: any(w.startswith(want) for w in fold(t).split())),
+             ("ilk_oneri", lambda t: True))
+    rule_of = lambda t: next(i for i, (_, test) in enumerate(rules) if test(t))
+
+    async def visible_options():
+        options, out = page.locator("[role=option]"), []
+        for i in range(min(await options.count(), 15)):
+            o = options.nth(i)
+            if await o.is_visible():
+                out.append((o, " ".join((await o.inner_text()).split())))
+        return out
+
+    visible = await visible_options()
+    if not visible:
+        notes["oneri"] = "hic [role=option] onerisi gorulmedi (secenekler adim 3'te)"
+        return {"notlar": notes, "adimlar": steps}
+    order = sorted(range(len(visible)), key=lambda i: (rule_of(visible[i][1]), i))
+    targets = [visible[i][1] for i in order[:picks]]
+    picked = []
+    for n, target in enumerate(targets, 1):
+        current, found = (visible, "ilk_liste") if n == 1 else (await visible_options(), "liste_acik_kaldi")
+        el = next((o for o, t in current if t == target), None)
+        if el is None and n > 1:
+            # Liste kapandi ya da yazi silindi: ayni kutuya ifadeyi yeniden yaz
+            again = None
+            if box_info.get("placeholder"):
+                again = await first_visible(page.get_by_placeholder(box_info["placeholder"], exact=True))
+            if again is None:
+                notes[f"oneri_{n}"] = "ikinci secim icin yazi kutusu tekrar bulunamadi"
+                break
+            await again.click(timeout=5000)
+            await again.fill("")
+            await again.press_sequentially(phrase, delay=120)
+            await page.wait_for_timeout(2500)
+            current, found = await visible_options(), "yeniden_yazildi"
+            el = next((o for o, t in current if t == target), None)
+        if el is None:
+            notes[f"oneri_{n}"] = f"'{target}' onerisi ikinci kez gorulmedi; gorulenler adimda"
+            await snap(f"4_oneri_{n}_bulunamadi", {"aranan": target, "oneriler": [t for _, t in current]})
+            break
+        await el.click(timeout=5000)
+        await page.wait_for_timeout(1500)
+        picked.append(target)
+        await snap("4_oneri_secildi" if picks == 1 else f"4_oneri_secildi_{n}",
+                   {"secilen": target, "secim_kurali": rules[rule_of(target)][0], "bulunus": found,
+                    "oneriler": [t for _, t in current]})
+    if not picked:
+        return {"notlar": notes, "adimlar": steps}
+    if len(targets) < picks:
+        notes["oneri_sayisi"] = f"{picks} oneri istendi, listede {len(targets)} vardi"
+
+    # Uygula: LinkedIn'de "Sonuçları göster" bir BAGLANTI (<a href>), buton degil.
+    # Ad metnin BASINDA olmali ("LinkedIn uygulamasını yükleyin" gibi alt bilgi baglantilari eslesmesin);
+    # ust menu, alt bilgi ve yan sutun (aside) disarida.
+    apply_rx = re.compile(r"^\s*(Sonuçları göster|Show results)", re.I)
+    apply = None
+    cands = page.locator("button, a, [role=button]").filter(has_text=apply_rx)
+    for i in range(min(await cands.count(), 15)):
+        el = cands.nth(i)
+        if await el.is_visible() and not await el.evaluate("e => !!e.closest('header, footer, aside')"):
+            apply = el
+            break
+    if apply is None:
+        notes["uygula"] = "'Sonuçları göster' bulunamadi (secim kendiliginden uygulanmis olabilir; adim 4 adresine bak)"
+        return {"notlar": notes, "adimlar": steps}
+    apply_text = " ".join((await apply.inner_text()).split())
+    # Baglantiysa tiklamadan once tam adresini kaydet: filtre kimligi zaten burada olabilir (arama adresi, kisisel bilgi yok)
+    link = await apply.evaluate("e => e.tagName === 'A' ? e.href : null")
+    link_info = {"uygula_ogesi": "baglanti" if link else "buton"}
+    if link:
+        link_info.update({"baglanti_adresi": link, "baglanti_filtreleri": _search_filters(link)})
+        if not urlsplit(link).path.startswith("/search/results/"):
+            notes["uygula"] = f"'{apply_text}' arama disi bir adrese gidiyor, tiklanmadi: {urlsplit(link).path}"
+            steps[-1].update(link_info)
+            return {"notlar": notes, "adimlar": steps}
+    try:
+        await apply.click(timeout=5000)
+    except PlaywrightError as e:
+        notes["uygula"] = f"'{apply_text}' tiklanamadi: {str(e).splitlines()[0]}"
+        steps[-1].update(link_info)
+        return {"notlar": notes, "adimlar": steps}
+    await page.wait_for_timeout(3500)
+    await snap("5_uygulandi", {"tiklanan": apply_text, **link_info, "secilenler": picked,
+                               "filtreler": _search_filters(page.url)})
+    return {"notlar": notes, "adimlar": steps}
 
 
 def _names_from_title(title: str) -> list[str]:
@@ -321,7 +494,36 @@ async def main():
     ap.add_argument("--sirket-arama", help="sirket aramasi icin kelime, ornegin 'teknoloji'")
     ap.add_argument("--sirket-arama-url", help="filtreli sirket aramasinin tam adresi (tarayicidan kopyala)")
     ap.add_argument("--sirket", action="append", default=[], help="sirket sayfasi adresi (en fazla 3 kez)")
+    ap.add_argument("--filtre-kutusu", help="sirket aramasinda filtre kutusuna yazilacak ifade, ornegin 'Ankara'")
+    ap.add_argument("--filtre-turu", choices=("konum", "sektor"), default="konum", help="hangi filtre (varsayilan konum)")
+    ap.add_argument("--oneri-sayisi", type=int, choices=(1, 2, 3), default=1,
+                    help="filtre kutusunda kac oneri secilsin (coklu secim denemesi, varsayilan 1)")
     args = ap.parse_args()
+    if args.filtre_kutusu is not None:
+        phrase = " ".join(args.filtre_kutusu.split())
+        if not phrase or len(phrase) > 60:
+            ap.error("--filtre-kutusu bos olamaz ve 60 karakteri gecemez")
+        if args.baglanti or args.sirket_arama or args.sirket_arama_url or args.sirket:
+            ap.error("--filtre-kutusu diger seceneklerle birlikte kullanilmaz")
+        await session.start()
+        try:
+            report = await inspect_filter_box(session.page, phrase, args.filtre_turu, args.oneri_sayisi)
+        finally:
+            await session.stop()
+        OUT_DIR.mkdir(exist_ok=True)
+        out = OUT_DIR / f"filtre_kutusu_{args.filtre_turu}.json"
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+        for st in report["adimlar"]:
+            extra = {k: st[k] for k in ("tiklanan", "kutu", "secilen", "secim_kurali", "bulunus", "secilenler", "uygula_ogesi", "baglanti_adresi", "baglanti_filtreleri", "filtreler") if k in st}
+            print(f"{st['adim']}: {len(st['secenekler'])} secenek {extra}")
+            for o in st["secenekler"][:8]:
+                print(f"     secenek: {o.get('role') or o.get('tag')} {o.get('text')!r}")
+        if report["adimlar"]:
+            print(f"son adres: {report['adimlar'][-1]['tam_adres']}")
+        for name, note in report["notlar"].items():
+            print(f"[NOT] {name}: {note}")
+        print(f"\nKaydedildi: {out} (+ ekran goruntuleri filtre_{args.filtre_turu}_*.png)")
+        return
     if not (args.baglanti or args.sirket_arama or args.sirket_arama_url or args.sirket):
         ap.error("--baglanti ya da --sirket-arama / --sirket-arama-url / --sirket verilmeli")
     if args.sirket_arama and args.sirket_arama_url:
