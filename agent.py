@@ -34,12 +34,14 @@ from playwright.async_api import Error as PlaywrightError
 
 from actions import DAILY_LIMITS, LinkedInUyari, Result, _done_today, follow_company, view_company, view_profile
 from browser_tools import ALL_TOOLS, READ_ONLY_TOOLS, _log, session
-from discovery import (MAX_COMPANIES, Eleme, Hedef, Secim, Selection, build_criteria, card_record, cards_for_model,
-                       decide, format_criteria_plan, format_discovery, load_settings, match_by_name,
-                       parse_exclusions, search_companies, select_companies, settings_for_prompt)
+from discovery import (MAX_COMPANIES, Eleme, FilterChanged, Hedef, Secim, SektorSecimi, Selection, build_criteria,
+                       card_record, cards_for_model, code_exclusions, decide, finalize_keywords, format_criteria_plan,
+                       format_discovery, learned_entry, load_settings, location_fallback, match_by_name,
+                       parse_exclusions, resolve_filter, save_settings, search_companies, sector_fallback,
+                       select_companies, settings_for_prompt, use_location, use_sector)
 from planner import (MAX_DRAFT, URL_RX, Plan, check_company_plan, check_plan, execute, extract_urls,
                      format_plan)
-from prompts import ELEME_PROMPT, KESIF_PROMPT, PLANNER_PROMPT, SECIM_PROMPT, build_system_prompt
+from prompts import ELEME_PROMPT, KESIF_PROMPT, PLANNER_PROMPT, SECIM_PROMPT, SEKTOR_PROMPT, build_system_prompt
 
 RUNS_FILE = Path("logs/runs.jsonl")
 
@@ -361,13 +363,76 @@ async def _approve_list(size: int):
         return None
 
 
+async def _learn_filter(llm, criteria, kind: str, phrase: str, record: dict):
+    """Q31/Q35: kimligi LinkedIn'in filtre kutusundan ogren; olmazsa Q32 yedegi (konum: merkez suzmesi,
+    sektor: arama kelimesi). Ogrenilen kayit criteria.new_entries'e girer, ayara ancak onayda yazilir."""
+    print(f"[FILTRE] '{phrase}' {kind} kimliği ayarda yok; LinkedIn'in filtre kutusundan öğreniliyor ...")
+
+    async def choose(suggestions: list[str]) -> list[int]:
+        listing = "\n".join(f"{i}. {s}" for i, s in enumerate(suggestions, 1))
+        sel, _ = await _structured(llm, SektorSecimi, SEKTOR_PROMPT,
+                                   f"Komut: {record['task']}\nSektor ifadesi: {phrase}\n<oneriler>\n{listing}\n</oneriler>",
+                                   record)
+        return sel.secilenler if sel else []
+
+    box = await resolve_filter(session.page, kind, phrase, choose if kind == "sektor" else None)
+    record.setdefault("filtre_kutusu", []).append(box.record())
+    if box.ids:
+        section, key, entry = learned_entry(box)
+        (use_location if kind == "konum" else use_sector)(criteria, key, entry, learned=True)
+        criteria.new_entries = [e for e in criteria.new_entries if e[:2] != (section, key)] + [(section, key, entry)]
+        print(f"[FILTRE] LinkedIn önerisi uygulandı: {' + '.join(box.chosen)}")
+        if box.note:
+            criteria.notes.append(f"Sektör önerilerinden bazıları seçilemedi ({box.note}); seçilenlerle arandı.")
+        return
+    why = f"LinkedIn'de '{phrase}' için {kind} filtresi bulunamadı ({box.note})"
+    (location_fallback if kind == "konum" else sector_fallback)(criteria, phrase, why)
+    print(f"[FILTRE] {why}; yedek yol kullanılıyor.")
+
+
+async def _search(llm, criteria, settings: dict, record: dict):
+    """Arama. LinkedIn KAYITLI bir konum/sektor kimligini degistirirse kayit eskimistir: silinir, kimlik filtre
+    kutusuyla bir kez yeniden ogrenilir ve arama bir kez tekrarlanir. Ikinci kez olursa durur."""
+    try:
+        return await search_companies(session.page, criteria.keywords, criteria.filters)
+    except FilterChanged as e:
+        stale = [(p, criteria.sources[p]) for p in sorted(e.changed) if p in criteria.sources]
+        if not stale or len(stale) != len(e.changed) or any(learned for _, (_, _, learned) in stale):
+            raise   # buyukluk/kelime degisti ya da az once ogrenilen kimlik tutmadi: tahmin yok, dur
+        for param, (section, key, _) in stale:
+            kind = "konum" if section == "konumlar" else "sektor"
+            settings.get(section, {}).pop(key, None)
+            save_settings(settings)
+            print(f"[AYAR] Kayıtlı {kind} '{key}' LinkedIn'de artık geçerli görünmüyor; kayıt silindi.")
+            criteria.notes.append(f"Kayıtlı {kind} kimliği ('{key}') eskimişti; silindi ve yeniden öğrenildi.")
+            record.setdefault("ayar_silindi", []).append([section, key])
+            await _learn_filter(llm, criteria, kind, criteria.phrases.get(kind) or key, record)
+        finalize_keywords(criteria)
+        record["arama"].update(filtreler=criteria.filters, kelime=criteria.keywords)
+        if not criteria.filters and not criteria.keywords:
+            raise RuntimeError("Yenilenen filtreyle de arama ölçütü kalmadı; yer adıyla kelime araması yapılmaz.")
+        return await search_companies(session.page, criteria.keywords, criteria.filters)
+
+
+def _save_learned(criteria, settings: dict, record: dict):
+    """Onaylanan plandaki yeni ogrenilen filtreleri ayar dosyasina yazar (Q31/Q38)."""
+    if not criteria.new_entries:
+        return
+    for section, key, entry in criteria.new_entries:
+        settings.setdefault(section, {})[key] = entry
+        print(f"[AYAR] Kaydedildi: {'konum' if section == 'konumlar' else 'sektör'} '{key}' = {entry['ad']}")
+    save_settings(settings)
+    record["ayar_kaydedildi"] = [[s, k] for s, k, _ in criteria.new_entries]
+
+
 async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record: dict):
-    """Olcute gore sirket: TEK filtreli arama (ilk sayfa) -> model eler -> kod secer (Q11/Q27) -> tek onay
-    (e / h / '2,4 hariç') -> sirketler TEK TEK takip edilir; LinkedIn uyarisinda hepsi durur (Q17)."""
+    """Olcute gore sirket: (ayarda olmayan konum/sektor -> filtre kutusu, Q31) -> TEK filtreli arama (ilk sayfa)
+    -> kod ve model eler -> kod secer (Q11/Q27) -> tek onay (e / h / '2,4 hariç') -> yeni filtreler kaydedilir
+    -> sirketler TEK TEK takip edilir; LinkedIn uyarisinda hepsi durur (Q17)."""
     criteria = build_criteria(hedef, settings)
     record["arama"] = {"filtreler": criteria.filters, "kelime": criteria.keywords, "istenen": criteria.count}
     print(f"[KESIF] Anlaşılan: {hedef.anlasilan}")
-    if not criteria.filters and not criteria.keywords:
+    if not criteria.filters and not criteria.keywords and not criteria.pending:
         record["status"] = "olcut yok"
         print("Komutta arama ölçütü (konum, sektör, büyüklük ya da konu) bulunamadı; hiçbir sayfa açılmadı.")
         return
@@ -380,23 +445,37 @@ async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record:
             print(f"  - {x}")
         return
 
-    for d in criteria.described:
-        print(f"  - {d}")
     await session.start()
-    cards = await search_companies(session.page, criteria.keywords, criteria.filters)
+    for kind in ("konum", "sektor"):
+        if kind in criteria.pending:
+            await _learn_filter(llm, criteria, kind, criteria.pending[kind], record)
+    finalize_keywords(criteria)
+    record["arama"].update(filtreler=criteria.filters, kelime=criteria.keywords)
+    if not criteria.filters and not criteria.keywords:
+        record["status"] = "olcut yok"
+        print("Konum filtresi bulunamadı ve başka ölçüt yok. Yer adıyla kelime araması yapılmaz (aynı adlı sayfalar "
+              "çıkar); hiçbir işlem yapılmadı.")
+        return
+    for d in criteria.lines():
+        print(f"  - {d}")
+    cards = await _search(llm, criteria, settings, record)
     record["arama"]["kart_sayisi"] = len(cards)
     if not cards:
         record["status"] = "sonuc yok"
         print("[SONUC YOK] Aramada şirket çıkmadı. Arama genişletilmedi.")
         return
-    eleme, _ = await _structured(
-        llm, Eleme, ELEME_PROMPT,
-        f"Olcut: {hedef.anlasilan}\n" + "\n".join(criteria.described) +
-        f"\n<kartlar>\n{cards_for_model(cards)}\n</kartlar>", record)
+    code_ex = code_exclusions(cards, criteria)      # alt sayfalar ve adi yalnizca arama ifadesi olanlar (Q33/Q36)
+    rest = [c for c in cards if c.no not in code_ex]
+    eleme = None
+    if rest:
+        eleme, _ = await _structured(
+            llm, Eleme, ELEME_PROMPT,
+            f"Olcut: {hedef.anlasilan}\n" + "\n".join(criteria.lines()) +
+            f"\n<kartlar>\n{cards_for_model(rest)}\n</kartlar>", record)
 
     left = DAILY_LIMITS["follow_company"] - _done_today("follow_company")
     limit = MAX_COMPANIES if dry_run else max(left, 0)
-    sel = select_companies(cards, criteria, eleme, limit)
+    sel = select_companies(cards, criteria, eleme, limit, code_ex)
     notes = list(criteria.notes) + checked.notes
     if not dry_run and left < criteria.count:
         notes.append(f"Bugün için {max(left, 0)} şirket takibi hakkı kaldı (sınır {DAILY_LIMITS['follow_company']}).")
@@ -408,14 +487,17 @@ async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record:
         hedef.anlasilan, criteria, len(cards), Selection(picked, sel.skipped_following, sel.excluded, sel.outside,
                                                          sel.filtered_out), checked.dropped, notes, dry_run))
     show(sel.picked)
+    unsaved = " Yeni öğrenilen filtreler kaydedilmedi." if criteria.new_entries else ""
     if not sel.picked:
         record["status"] = "yapilacak islem yok"
+        print(f"Takip edilecek şirket yok.{unsaved}".rstrip())
         return
     excluded = await _approve_list(len(sel.picked))
     if excluded is None:
         record["status"] = "reddedildi"
-        print("Plan reddedildi; hiçbir işlem yapılmadı.")
+        print(f"Plan reddedildi; hiçbir işlem yapılmadı.{unsaved}")
         return
+    _save_learned(criteria, settings, record)
     picked = [c for i, c in enumerate(sel.picked, 1) if i not in excluded]
     if excluded:
         record["haric"] = sorted(excluded)

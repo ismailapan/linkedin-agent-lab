@@ -249,7 +249,7 @@ async def inspect_filter_box(page, phrase: str, kind: str, picks: int = 1) -> di
 
     # Oneri sirasi: once ifadeyle baslayan, sonra bir kelimesi ifadeyle baslayan, sonra digerleri; esitlikte
     # LinkedIn'in kendi sirasi ("oyun" -> "Bilgisayar Oyunları", "Mobil Oyun Uygulamaları", ...)
-    fold = lambda t: " ".join(t.replace("İ", "i").replace("I", "ı").lower().split())
+    fold = lambda t: " ".join(t.replace("İ", "i").replace("I", "i").lower().replace("ı", "i").split())   # I/İ/ı farki yok
     want = fold(phrase)
     rules = (("ifadeyle_baslayan", lambda t: fold(t).startswith(want)),
              ("kelimesi_ifadeyle_baslayan", lambda t: any(w.startswith(want) for w in fold(t).split())),

@@ -1,14 +1,73 @@
 {
-  "_aciklama": "Kesif modu ayarlari. Kimlikler LinkedIn filtresi elle secilip adres cubugundan kopyalanarak eklenir; tahminle eklenmez. 'eslesme': kart merkez satirinda aranacak kelimeler (buyuk/kucuk harf ve Turkce karakter fark etmez).",
+  "_aciklama": "Kesif modu ayarlari. Kimlikler LinkedIn'in arama filtre kutusundan otomatik ogrenilir ve plan onaylaninca buraya yazilir (elle de eklenebilir); tahminle eklenmez. LinkedIn kayitli bir kimligi kabul etmezse kayit silinip yeniden ogrenilir. 'eslesme': kart merkez satirinda aranacak kelimeler (buyuk/kucuk harf ve Turkce karakter fark etmez).",
   "konumlar": {
-    "istanbul": {"ad": "İstanbul, Türkiye", "geo": "102424322", "eslesme": ["istanbul"]}
+    "istanbul": {
+      "ad": "İstanbul, Türkiye",
+      "geo": "102424322",
+      "eslesme": [
+        "istanbul"
+      ]
+    },
+    "ankara": {
+      "ad": "Ankara, Türkiye",
+      "geo": "100138681",
+      "eslesme": [
+        "ankara"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-24)"
+    },
+    "bursa": {
+      "ad": "Bursa, Türkiye",
+      "geo": "101950005",
+      "eslesme": [
+        "bursa"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-24)"
+    }
   },
   "sektorler": {
-    "teknoloji": {"ad": "Yazılım Geliştirme + BT Hizmetleri ve BT Danışmanlığı + Teknoloji, Bilgi ve İnternet", "kimlikler": ["4", "6", "96"]}
+    "teknoloji": {
+      "ad": "Yazılım Geliştirme + BT Hizmetleri ve BT Danışmanlığı + Teknoloji, Bilgi ve İnternet",
+      "kimlikler": [
+        "4",
+        "6",
+        "96"
+      ]
+    },
+    "yazilim": {
+      "ad": "Yazılım Geliştirme + BT Sistemi Özel Yazılım Geliştirme",
+      "kimlikler": [
+        "4",
+        "3102"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-24)"
+    },
+    "oyun": {
+      "ad": "Bilgisayar Oyunları + Mobil Oyun Uygulamaları",
+      "kimlikler": [
+        "109",
+        "3131"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-24)"
+    }
   },
   "buyukluk": {
-    "buyuk": {"ad": "1.001+ çalışan", "kodlar": ["G", "H", "I"]}
+    "buyuk": {
+      "ad": "1.001+ çalışan",
+      "kodlar": [
+        "G",
+        "H",
+        "I"
+      ]
+    }
   },
   "varsayilan_sirket_sayisi": 3,
-  "varsayilan_roller": ["Kurucu", "Co-Founder", "CEO", "CTO", "İnsan Kaynakları", "Talent Acquisition"]
+  "varsayilan_roller": [
+    "Kurucu",
+    "Co-Founder",
+    "CEO",
+    "CTO",
+    "İnsan Kaynakları",
+    "Talent Acquisition"
+  ]
 }

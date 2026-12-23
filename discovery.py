@@ -1,12 +1,15 @@
-"""Yapim sirasi 3. adim: kesif modu icin arama ve kart ayristirma (sadece OKUR, hicbir seye tiklamaz).
+"""Yapim sirasi 3. adim: kesif modu icin arama ve kart ayristirma. Hicbir takip/baglanti dugmesine tiklamaz.
 
 search_companies: LinkedIn sirket aramasinin ILK sayfasindaki kartlari okur ve ayristirir.
 match_by_name   : komutta adi verilen sirketi kartlar arasinda kodla eslestirir (ad birebir ayniysa).
 Birebir eslesme yoksa secimi model yapar (agent.py), kod da secilen adresin bu aramada
 gercekten gorulup gorulmedigini denetler.
+resolve_filter  : ayarda olmayan konum/sektorun LinkedIn kimligini arama sayfasindaki filtre kutusundan
+                  ogrenir (Q31). Sadece arama sayfasinin filtre ogelerine dokunur.
 """
 import json
 import re
+import time
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -29,6 +32,18 @@ FILTER_KEYS = ("keywords", "companyHqGeo", "industryCompanyVertical", "companySi
 
 def load_settings() -> dict:
     return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+
+
+def save_settings(settings: dict):
+    """Ayar dosyasini once gecici dosyaya yazar, sonra yerine koyar (yarim kalmis dosya olmaz)."""
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(SETTINGS_FILE)
+
+
+def settings_key(phrase: str) -> str:
+    """Kullanicinin ifadesinden ayar anahtari (Q38): 'Ankara' -> 'ankara', 'Mobil Oyun' -> 'mobil oyun'."""
+    return norm_name(phrase)[:40]
 
 
 def settings_for_prompt(settings: dict) -> str:
@@ -62,6 +77,8 @@ COMPANY_CARDS_JS = r"""
 
 FOLLOW_LINE_RX = re.compile(r"^\s*(Takip Et|Follow|Takip ediliyor|Following)\s*$")
 FOLLOWERS_RX = re.compile(r"([\d.,]+)\s*(B|Mn|M|K)?\s*(takipçi|followers?)\b", re.I)
+PARENT_RX = re.compile(r"^\s*(Sayfa|Page)\s*:\s*(.+?)\s*$", re.I)     # "Sayfa: LinkedIn" = baska sirketin alt sayfasi
+WEBSITE_RX = re.compile(r"^\s*(Web sitesini ziyaret et|Visit website)\s*$", re.I)
 SOCIAL_RX = re.compile(r"bu sayfayı takip ediyor|follows? this page|burada çalışıyor|work here", re.I)
 LEGAL_RX = re.compile(r"\b(a\.?\s?ş\.?|ltd\.?|şti\.?|inc\.?|llc|gmbh|corp\.?|co\.?)(?=\s|$)", re.I)
 
@@ -77,6 +94,7 @@ class CompanyCard:
     followers: int | None = None
     following: str | None = None   # "takip ediliyor" | "takip edilmiyor" | None
     about: str = ""              # kisa aciklama (modele sadece secim icin)
+    parent: str = ""             # "Sayfa: X" satiri varsa X: bu kart X'in alt (vitrin) sayfasi (Q36)
 
     def summary(self) -> str:
         parts = [self.name, self.industry, f"merkez: {self.location}" if self.location else "", self.followers_text]
@@ -111,7 +129,8 @@ def parse_card(no: int, raw: dict) -> CompanyCard | None:
     btn = next((i for i, l in enumerate(rest) if FOLLOW_LINE_RX.match(l)), None)
     meta = rest[:btn] if btn is not None else rest[:2]
     after = rest[btn + 1:] if btn is not None else rest[2:]
-    meta = [m for m in meta if not FOLLOWERS_RX.search(m) and not SOCIAL_RX.search(m)]
+    meta = [m for m in meta if not FOLLOWERS_RX.search(m) and not SOCIAL_RX.search(m)
+            and not PARENT_RX.match(m) and not WEBSITE_RX.match(m)]
     card.industry = meta[0] if meta else ""
     card.location = meta[1] if len(meta) > 1 else ""
     about = []
@@ -119,6 +138,10 @@ def parse_card(no: int, raw: dict) -> CompanyCard | None:
         if FOLLOWERS_RX.search(line):
             part = line.split("·")[-1].strip()          # "İsmail bu sayfayı takip ediyor · 592.284 takipçi"
             card.followers_text, card.followers = part, parse_count(part)
+        elif PARENT_RX.match(line):
+            card.parent = PARENT_RX.match(line).group(2)
+        elif WEBSITE_RX.match(line):
+            continue
         elif not SOCIAL_RX.search(line):
             about.append(line)
     card.about = " ".join(about)[:300]
@@ -129,6 +152,17 @@ def parse_card(no: int, raw: dict) -> CompanyCard | None:
         elif FOLLOW_LINE_RX.match(t) and card.following is None:
             card.following = "takip edilmiyor"
     return card
+
+
+class FilterChanged(RuntimeError):
+    """LinkedIn arama filtrelerini degistirdi: istenen ve acilan filtreler (kayitli kimlik eskimis olabilir)."""
+    def __init__(self, msg: str, want: dict, got: dict):
+        super().__init__(msg)
+        self.want, self.got = want, got
+
+    @property
+    def changed(self) -> set[str]:
+        return {k for k in set(self.want) | set(self.got) if self.want.get(k) != self.got.get(k)}
 
 
 def search_filters(url: str) -> dict:
@@ -169,7 +203,7 @@ async def search_companies(page, keywords: str = "", filters: dict | None = None
     if filters and want != got:
         msg = f"LinkedIn arama filtrelerini degistirdi (istenen {want}, acilan {got}); sonuclar kullanilmadi."
         _log("search_companies", log_args, msg)
-        raise RuntimeError(msg)
+        raise FilterChanged(msg, want, got)
 
     async def has_cards():
         return await page.locator('main a[href*="/company/"]').count() > 0
@@ -183,6 +217,196 @@ async def search_companies(page, keywords: str = "", filters: dict | None = None
         c.no = i
     _log("search_companies", log_args, f"{len(cards)} kart: " + ", ".join(c.name for c in cards))
     return cards
+
+
+# ---------------------------------------------------------------- filtre kutusu (Q31/Q35)
+# Denetimde goruldu (2026-12-24): "Konum"/"Sektör" dugmesi -> yazi kutusu ("Konum ekleyin") -> [role=option]
+# onerileri. Oneriye tiklayinca liste kapanir, yazi silinir, secilen kutuda isaretli kalir; ifade yeniden
+# yazilinca secilmis olan da listede gorunur (ona tekrar tiklanmaz: secimi kaldirabilir). "Sonuçları göster"
+# bir BAGLANTI; href'inde filtre yok, kimlik tiklamadan SONRA sayfa adresinde gorunur.
+
+FILTER_CHIP = {"konum": re.compile(r"^\s*(Konum|Konumlar|Locations?)\s*$"),
+               "sektor": re.compile(r"^\s*(Sektör|Sektörler|Industry|Industries)\s*$")}
+FILTER_PARAM = {"konum": "companyHqGeo", "sektor": "industryCompanyVertical"}
+APPLY_RX = re.compile(r"^\s*(Sonuçları göster|Show results)", re.I)   # alt bilgideki "uygulamasını" eslesmesin
+BOX_INPUT = "input[type=text], input:not([type]), input[role=combobox], [role=combobox] input"
+OUTSIDE_FILTERS = "header, footer, aside"   # ust menu arama kutusu, alt bilgi ve yan sutun ASLA kullanilmaz
+MAX_SECTORS = 3
+
+
+def _fold(text: str) -> str:
+    """Oneri karsilastirmasi icin: buyuk/kucuk harf ve I/İ/ı farki yok sayilir ("Istanbul" ~ "İstanbul")."""
+    s = text.replace("İ", "i").replace("I", "i").lower().replace("ı", "i")
+    s = "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
+    return " ".join(s.split())
+
+
+def rank_suggestions(phrase: str, names: list[str]) -> list[str]:
+    """Oneri sirasi: ifadeyle baslayan > bir kelimesi ifadeyle baslayan > digerleri; esitlikte LinkedIn'in sirasi."""
+    want = _fold(phrase)
+    def rule(name):
+        f = _fold(name)
+        return 0 if f.startswith(want) else 1 if any(w.startswith(want) for w in f.split()) else 2
+    return sorted(names, key=lambda n: (rule(n), names.index(n)))
+
+
+@dataclass
+class FilterBox:
+    """Filtre kutusu sonucu. ids bossa kimlik ogrenilemedi, note nedenini soyler (Q32 yedegi cagirana kalir)."""
+    kind: str                                    # "konum" | "sektor"
+    phrase: str
+    suggestions: list[str] = field(default_factory=list)
+    chosen: list[str] = field(default_factory=list)
+    ids: list[str] = field(default_factory=list)
+    note: str = ""
+
+    def record(self) -> dict:
+        return {"tur": self.kind, "ifade": self.phrase, "oneriler": self.suggestions[:10], "secilen": self.chosen,
+                "kimlikler": self.ids, **({"not": self.note} if self.note else {})}
+
+
+async def _first_visible(loc, limit: int = 15):
+    for i in range(min(await loc.count(), limit)):
+        el = loc.nth(i)
+        if await el.is_visible() and not await el.evaluate(f"e => !!e.closest('{OUTSIDE_FILTERS}')"):
+            return el
+    return None
+
+
+async def _visible_options(page) -> list[tuple]:
+    options, out = page.locator("[role=option]"), []
+    for i in range(min(await options.count(), 15)):
+        o = options.nth(i)
+        if await o.is_visible():
+            text = " ".join((await o.inner_text()).split())
+            if text:
+                out.append((o, text))
+    return out
+
+
+async def _type_phrase(page, box, phrase: str) -> list[tuple]:
+    """Kutuyu temizler, ifadeyi tus tus yazar (oneri listesi tus olaylariyla aciliyor), onerileri bekler."""
+    await box.click(timeout=5000)
+    await box.fill("")
+    await box.press_sequentially(phrase, delay=120)
+    async def has_options():
+        return bool(await _visible_options(page))
+    await _wait_for({"oneri": has_options}, timeout_ms=4000)
+    await page.wait_for_timeout(500)     # liste parca parca dolabiliyor
+    return await _visible_options(page)
+
+
+async def _open_box(page, kind: str, phrase: str):
+    """Bos sirket aramasini acar, filtre dugmesine tiklar, kutuya ifadeyi yazar. Doner: (kutu, oneriler, not)."""
+    problem = await _goto(SEARCH_BASE + "?origin=FACETED_SEARCH", 1500)
+    if _auth_wall(page.url):
+        raise LinkedInUyari(f"LinkedIn giris/dogrulama sayfasi gosterdi ({page.url.split('?')[0]}). Elle kontrol et.")
+    if problem:
+        raise RuntimeError(problem)
+    chips = page.locator("button, [role=button]").filter(has_text=FILTER_CHIP[kind])
+    async def chip_ready():
+        return await _first_visible(chips) is not None
+    await _wait_for({"dugme": chip_ready}, timeout_ms=SEARCH_WAIT_MS)
+    chip = await _first_visible(chips)
+    if chip is None:
+        return None, [], f"'{kind}' filtre düğmesi bulunamadı"
+    await chip.click(timeout=5000)
+    inputs = page.locator(BOX_INPUT)
+    async def box_ready():
+        return await _first_visible(inputs) is not None
+    await _wait_for({"kutu": box_ready}, timeout_ms=5000)
+    box = await _first_visible(inputs)
+    if box is None:
+        return None, [], "filtre yazı kutusu açılmadı"
+    options = await _type_phrase(page, box, phrase)
+    return box, [t for _, t in options], ""
+
+
+async def _pick_and_apply(page, kind: str, phrase: str, box, targets: list[str]) -> tuple[list[str], list[str], str]:
+    """Hedef onerileri sirayla secer (gerekirse ifadeyi yeniden yazar), 'Sonuçları göster'e tiklar, kimlikleri
+    adresten okur. Doner: (secilenler, kimlikler, not)."""
+    placeholder = await box.get_attribute("placeholder")
+    picked, missed = [], []
+    for n, target in enumerate(targets):
+        current = await _visible_options(page)
+        el = next((o for o, t in current if t == target), None)
+        if el is None and n > 0:   # liste kapandi, yazi silindi: ayni kutuya yeniden yaz
+            again = await _first_visible(page.get_by_placeholder(placeholder, exact=True)) if placeholder else None
+            if again is not None:
+                current = await _type_phrase(page, again, phrase)
+                el = next((o for o, t in current if t == target), None)
+        if el is None:
+            missed.append(target)
+            continue
+        await el.click(timeout=5000)
+        await page.wait_for_timeout(1200)
+        picked.append(target)
+    if not picked:
+        return [], [], "öneri tıklanamadı"
+    apply = await _first_visible(page.locator("button, a, [role=button]").filter(has_text=APPLY_RX))
+    if apply is None:
+        return picked, [], "'Sonuçları göster' bulunamadı"
+    link = await apply.evaluate("e => e.tagName === 'A' ? e.href : null")
+    if link and not urlsplit(link).path.startswith("/search/results/"):
+        return picked, [], f"'Sonuçları göster' arama dışı bir adrese gidiyor ({urlsplit(link).path}); tıklanmadı"
+    await apply.click(timeout=5000)
+    param = FILTER_PARAM[kind]
+    async def applied():
+        return param in parse_qs(urlsplit(page.url).query)
+    await _wait_for({"adres": applied}, timeout_ms=SEARCH_WAIT_MS)
+    raw = parse_qs(urlsplit(page.url).query).get(param, [""])[0]
+    try:
+        ids = [str(x) for x in json.loads(raw)] if raw else []
+    except ValueError:
+        ids = []
+    if not ids or not all(i.isdigit() for i in ids):
+        return picked, [], f"adreste {param} kimliği okunamadı"
+    if len(ids) != len(picked):
+        return picked, [], f"{len(picked)} öneri seçildi ama adreste {len(ids)} kimlik var; kullanılmadı"
+    note = f"şu öneriler seçilemedi: {', '.join(missed)}" if missed else ""
+    return picked, ids, note
+
+
+async def resolve_filter(page, kind: str, phrase: str, choose=None) -> FilterBox:
+    """Q31/Q35: ayarda olmayan konum/sektorun kimligini LinkedIn'in filtre kutusundan ogrenir.
+    Konumda kural: ifadeyle baslayan ilk oneri. Sektorde choose(oneriler) -> 1'den numaralar (model, en fazla 3).
+    Kimlik bulunamazsa ids bos, note dolu doner; arama genisletilmez, yedek (Q32) cagirandadir."""
+    session.page = page
+    res = FilterBox(kind, phrase)
+    box, res.suggestions, res.note = await _open_box(page, kind, phrase)
+    if box is not None and not res.suggestions:
+        res.note = f"LinkedIn '{phrase}' için {kind} önerisi vermedi"
+    if res.note:
+        _log("filtre_kutusu", {"tur": kind, "ifade": phrase}, res.note)
+        return res
+    if kind == "konum":
+        targets = rank_suggestions(phrase, res.suggestions)[:1]
+    else:
+        nums = list(await choose(res.suggestions)) if choose else [1]
+        targets = [res.suggestions[i - 1] for i in dict.fromkeys(nums)
+                   if isinstance(i, int) and 1 <= i <= len(res.suggestions)][:MAX_SECTORS]
+        if not targets:
+            res.note = f"LinkedIn'in '{phrase}' önerilerinden hiçbiri komuta uygun bulunmadı"
+            _log("filtre_kutusu", {"tur": kind, "ifade": phrase}, res.note)
+            return res
+    res.chosen, res.ids, res.note = await _pick_and_apply(page, kind, phrase, box, targets)
+    if not res.ids:
+        res.chosen = []
+    _log("filtre_kutusu", {"tur": kind, "ifade": phrase},
+         f"{res.chosen} -> {res.ids}" + (f" ({res.note})" if res.note else ""))
+    return res
+
+
+def learned_entry(box: FilterBox) -> tuple[str, str, dict]:
+    """Ogrenilen kimligin ayar kaydi (Q38). Doner: (bolum, anahtar, kayit)."""
+    key = settings_key(box.phrase)
+    day = time.strftime("%Y-%m-%d")
+    if box.kind == "konum":
+        name = box.chosen[0]
+        return "konumlar", key, {"ad": name, "geo": box.ids[0], "eslesme": [norm_name(name.split(",")[0])],
+                                 "kaynak": f"LinkedIn filtre önerisi ({day})"}
+    return "sektorler", key, {"ad": " + ".join(box.chosen), "kimlikler": list(box.ids),
+                              "kaynak": f"LinkedIn filtre önerisi ({day})"}
 
 
 def norm_name(name: str) -> str:
@@ -262,14 +486,20 @@ class Hedef(BaseModel):
     sayi: int | None = Field(default=None, description="olcute_gore_sirket: komutta istenen sirket sayisi; yoksa null")
     konum: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki yer adi, yalin (Istanbul); yoksa null")
     konum_anahtari: str | None = Field(default=None, description="Ayar listesindeki konum anahtari; listede yoksa null")
-    sektor: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki sektor ifadesi; yoksa null")
+    sektor: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki sektor/alan ifadesi; yoksa null")
     sektor_anahtari: str | None = Field(default=None, description="Ayar listesindeki sektor anahtari; listede yoksa null")
     buyuk: bool = Field(default=False, description="Komut 'buyuk' sirket istiyorsa true")
-    anahtar_kelime: str | None = Field(default=None, description="Sadece sektor disi ozel bir kavram icin arama kelimesi")
+    anahtar_kelime: str | None = Field(
+        default=None, description="Sadece sektor olmayan ozel bir kavram icin arama kelimesi; yer adi ASLA degil")
     islemler: list[Literal["follow", "like", "connect", "message"]] = Field(
         default_factory=list, description="Komutta acikca istenen islemler")
     anlasilan: str = Field(description="Komuttan ne anladigin, tek kisa cumle (Turkce)")
     notlar: list[str] = Field(default_factory=list, description="Yapilamayacak istekler ve nedenleri")
+
+
+class SektorSecimi(BaseModel):
+    secilenler: list[int] = Field(default_factory=list, description="Komuta uyan onerilerin numaralari (en fazla 3)")
+    gerekce: str = Field(description="Tek kisa cumle (Turkce)")
 
 
 class Secim(BaseModel):
@@ -333,13 +563,79 @@ class Criteria:
     filters: dict = field(default_factory=dict)
     location_tokens: list[str] = field(default_factory=list)   # merkez satirinda aranacaklar (Q27)
     location_name: str = ""
-    described: list[str] = field(default_factory=list)          # plan ekraninda "Arama" satirlari
+    described: dict = field(default_factory=dict)               # plan ekraninda "Arama" satirlari (tur -> satir)
     notes: list[str] = field(default_factory=list)
+    pending: dict = field(default_factory=dict)                 # ayarda yok, filtre kutusuyla cozulecek: tur -> ifade
+    sources: dict = field(default_factory=dict)                 # filtre parametresi -> (bolum, anahtar, yeni mi)
+    new_entries: list = field(default_factory=list)             # onayda ayara yazilacak (bolum, anahtar, kayit)
+    generic: set = field(default_factory=set)                   # adi yalnizca bunlardan biri olan kart elenir (Q33)
+    words: list[str] = field(default_factory=list)              # arama kelimesi adaylari (yer adi ASLA girmez)
+    phrases: dict = field(default_factory=dict)                 # kullanicinin ifadeleri: tur -> ifade
+
+    def lines(self) -> list[str]:
+        return list(self.described.values())
+
+
+def use_location(c: Criteria, key: str, entry: dict, learned: bool):
+    c.filters["companyHqGeo"] = [entry["geo"]]
+    c.location_tokens = [norm_name(t) for t in entry.get("eslesme", [])] or [norm_name(entry["ad"].split(",")[0])]
+    c.location_name = entry["ad"]
+    c.generic.update(c.location_tokens)
+    c.sources["companyHqGeo"] = ("konumlar", key, learned)
+    tail = "LinkedIn önerisi; onaylarsan kaydedilir" if learned else "kayıtlı"
+    c.described["konum"] = f"Konum filtresi: {entry['ad']} ({tail}; şirketin o konumda ofisi olması yeterli)"
+    c.pending.pop("konum", None)
+
+
+def location_fallback(c: Criteria, loc: str, why: str):
+    """Q32: konum kimligi yok -> konum filtresiz ara, kart merkez satirini kodla suz. Yer adi kelime OLMAZ."""
+    c.filters.pop("companyHqGeo", None)
+    c.sources.pop("companyHqGeo", None)
+    c.location_tokens = [norm_name(loc)]
+    c.location_name = loc
+    c.described["konum"] = f"Konum: {loc} (konum filtresi yok; kart merkezi kodla süzülür)"
+    c.notes.append(f"{why}; konum filtresiz arandı, merkez satırında '{loc}' geçenler alındı.")
+    c.pending.pop("konum", None)
+
+
+def use_sector(c: Criteria, key: str, entry: dict, learned: bool):
+    c.filters["industryCompanyVertical"] = list(entry["kimlikler"])
+    c.sources["industryCompanyVertical"] = ("sektorler", key, learned)
+    tail = " (LinkedIn önerisi; onaylarsan kaydedilir)" if learned else ""
+    c.described["sektor"] = f"Sektör filtresi: {entry['ad']}{tail}"
+    c.pending.pop("sektor", None)
+
+
+def sector_fallback(c: Criteria, sec: str, why: str):
+    """Q32: sektor kimligi yok -> ifade arama kelimesi olur."""
+    c.filters.pop("industryCompanyVertical", None)
+    c.sources.pop("industryCompanyVertical", None)
+    c.words.append(sec)
+    c.described["sektor"] = f"Sektör: {sec} (sektör filtresi yok; kelimeyle arandı)"
+    c.notes.append(f"{why}; '{sec}' arama kelimesi olarak kullanıldı.")
+    c.pending.pop("sektor", None)
+
+
+def finalize_keywords(c: Criteria):
+    """Arama kelimesi: model anahtar kelimesi + sektor yedegi. Konum kelimeleri cikarilir (Q32), tekrarlar atilir."""
+    banned = set(c.location_tokens) | ({norm_name(c.location_name)} if c.location_name else set())
+    unique, seen = [], set()
+    for w in c.words:
+        kept = " ".join(t for t in w.split() if norm_name(t) not in banned)   # "oyun Bursa" -> "oyun"
+        n = norm_name(kept)
+        if n and n not in seen and n not in banned:
+            seen.add(n)
+            unique.append(kept)
+    c.keywords = " ".join(" ".join(unique).split())[:80]
+    c.described.pop("kelime", None)
+    if c.keywords:
+        c.described["kelime"] = f"Arama kelimesi: {c.keywords}"
 
 
 def build_criteria(hedef: Hedef, settings: dict) -> Criteria:
     """Modelin hedef tanimini ayar dosyasina gore filtrelere cevirir. Model kimlik uretemez: sadece ayar
-    anahtari secer; listede olmayan konum/sektor anahtar kelimeyle aranir ve plana not dusulur (Q25)."""
+    anahtari secer. Ayarda olmayan konum/sektor 'pending' olur: agent filtre kutusuyla kimligi ogrenir (Q31),
+    ogrenemezse location_fallback / sector_fallback (Q32). Sonda finalize_keywords cagrilmalidir."""
     default = int(settings.get("varsayilan_sirket_sayisi", 3))
     notes = []
     if hedef.sayi is None or hedef.sayi < 1:
@@ -350,45 +646,34 @@ def build_criteria(hedef: Hedef, settings: dict) -> Criteria:
         if hedef.sayi > MAX_COMPANIES:
             notes.append(f"Komut başına en fazla {MAX_COMPANIES} şirket; {hedef.sayi} yerine {MAX_COMPANIES} seçildi.")
     c = Criteria(count=count, notes=notes)
-    words = []
     konumlar, sektorler = settings.get("konumlar", {}), settings.get("sektorler", {})
-    loc = (hedef.konum or "").strip()
-    if hedef.konum_anahtari in konumlar:
-        k = konumlar[hedef.konum_anahtari]
-        c.filters["companyHqGeo"] = [k["geo"]]
-        c.location_tokens = [norm_name(t) for t in k.get("eslesme", [])]
-        c.location_name = k["ad"]
-        c.described.append(f"Konum filtresi: {k['ad']} (şirketin o konumda ofisi olması yeterli)")
+    loc = " ".join((hedef.konum or "").split())[:60]
+    sec = " ".join((hedef.sektor or "").split())[:60]
+    # Model anahtari secmediyse bile ifade kayitli bir anahtara denk geliyorsa o kullanilir (onbellek, Q38)
+    loc_key = hedef.konum_anahtari if hedef.konum_anahtari in konumlar else settings_key(loc) if loc else None
+    sec_key = hedef.sektor_anahtari if hedef.sektor_anahtari in sektorler else settings_key(sec) if sec else None
+    c.phrases = {k: v for k, v in (("konum", loc), ("sektor", sec)) if v}
+    if loc_key in konumlar:
+        use_location(c, loc_key, konumlar[loc_key], learned=False)
     elif loc:
-        words.append(loc)
-        c.location_tokens = [norm_name(loc)]
-        c.location_name = loc
-        c.described.append(f"Konum: {loc} (filtre listesinde yok; kelimeyle arandı, kart merkezi kodla süzülür)")
-        c.notes.append(f"'{loc}' konum filtre listesinde yok; anahtar kelimeyle arandı.")
-    sec = (hedef.sektor or "").strip()
-    if hedef.sektor_anahtari in sektorler:
-        k = sektorler[hedef.sektor_anahtari]
-        c.filters["industryCompanyVertical"] = list(k["kimlikler"])
-        c.described.append(f"Sektör filtresi: {k['ad']}")
+        c.pending["konum"] = loc
+        c.location_tokens, c.location_name = [norm_name(loc)], loc
+    if sec_key in sektorler:
+        use_sector(c, sec_key, sektorler[sec_key], learned=False)
     elif sec:
-        words.append(sec)
-        c.described.append(f"Sektör: {sec} (filtre listesinde yok; kelimeyle arandı)")
-        c.notes.append(f"'{sec}' sektör filtre listesinde yok; anahtar kelimeyle arandı.")
+        c.pending["sektor"] = sec
     if hedef.buyuk:
         k = settings.get("buyukluk", {}).get("buyuk")
         if k:
             c.filters["companySize"] = list(k["kodlar"])
-            c.described.append(f"Büyüklük filtresi: {k['ad']}")
+            c.described["buyukluk"] = f"Büyüklük filtresi: {k['ad']}"
     if hedef.anahtar_kelime and hedef.anahtar_kelime.strip():
-        words.insert(0, hedef.anahtar_kelime.strip())
-    unique, seen = [], set()   # model ayni kavrami hem sektor hem anahtar kelime olarak verebilir
-    for w in words:
-        if norm_name(w) not in seen:
-            seen.add(norm_name(w))
-            unique.append(w)
-    c.keywords = " ".join(" ".join(unique).split())[:80]
-    if c.keywords:
-        c.described.append(f"Arama kelimesi: {c.keywords}")
+        c.words.append(" ".join(hedef.anahtar_kelime.split()))
+    # Q33: adi yalnizca arama kelimesi / yer / sektor ifadesi olan sayfalar ("Oyun", "Ankara", "Teknoloji")
+    for w in [loc, sec, hedef.anahtar_kelime or "", loc_key or "", sec_key or ""]:
+        if norm_name(w):
+            c.generic.add(norm_name(w))
+    finalize_keywords(c)
     return c
 
 
@@ -401,16 +686,31 @@ def location_match(card: CompanyCard, tokens: list[str]) -> bool:
 class Selection:
     picked: list[CompanyCard]                 # takip edilecekler (sira = plan numarasi)
     skipped_following: list[CompanyCard]      # zaten takip edilenler (atlandi)
-    excluded: list[tuple[CompanyCard, str]]   # model eledi (neden)
-    outside: list[CompanyCard]                # merkezi baska yerde olan secilenler (planda isaretlenir)
-    filtered_out: list[CompanyCard]           # konum filtrede yokken merkez eslesmedigi icin atilanlar
+    excluded: list[tuple[CompanyCard, str]]   # kod ya da model eledi (neden)
+    outside: list[CompanyCard]                # merkezi baska yerde ya da bilinmeyen secilenler (planda isaretlenir)
+    filtered_out: list[CompanyCard]           # konum filtresi yokken merkez eslesmedigi icin atilanlar
 
 
-def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme | None, limit: int) -> Selection:
-    """Q11/Q27 kurallari: model elediklerini cikar; zaten takip edilenleri atla; merkezi konumla eslesenler once
-    (takipciye gore), digerleri sadece yetmezse. Konum filtre listesinde yoksa merkez eslesmeyenler atilir (Q25)."""
+def code_exclusions(cards: list[CompanyCard], criteria: Criteria) -> dict[int, str]:
+    """Modele sormadan kodun eledikleri: baska sirketin alt sayfasi (Q36), adi yalnizca arama kelimesi olan
+    sayfa (Q33). Bu kartlar modele gonderilmez."""
+    out = {}
+    for c in cards:
+        if c.parent:
+            out[c.no] = f"{c.parent} sayfasının alt sayfası"
+        elif norm_name(c.name) in criteria.generic:
+            out[c.no] = f"adı yalnızca arama ifadesi ('{c.name}'), şirket sayfası gibi görünmüyor"
+    return out
+
+
+def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme | None, limit: int,
+                     code_excluded: dict[int, str] | None = None) -> Selection:
+    """Q11/Q27 kurallari: kodun ve modelin elediklerini cikar; zaten takip edilenleri atla; merkezi konumla
+    eslesenler once (takipciye gore), digerleri (merkezi baska yerde ya da bilinmeyen, Q37) sadece yetmezse.
+    Konum filtresi yoksa (Q32) merkez eslesmeyenler atilir."""
     numbers = {c.no for c in cards}
     reasons = {e.no: e.neden.strip() for e in (eleme.elenenler if eleme else []) if e.no in numbers}
+    reasons.update({n: why for n, why in (code_excluded or {}).items() if n in numbers})
     excluded = [(c, reasons[c.no]) for c in cards if c.no in reasons]
     rest = [c for c in cards if c.no not in reasons]
     skipped = [c for c in rest if c.following == "takip ediliyor"]
@@ -420,7 +720,7 @@ def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme 
     if criteria.location_tokens:
         home = sorted([c for c in rest if location_match(c, criteria.location_tokens)], key=by_followers)
         away = sorted([c for c in rest if not location_match(c, criteria.location_tokens)], key=by_followers)
-        if "companyHqGeo" not in criteria.filters:   # kelimeyle arandi: merkez eslesmeyen kart konum disidir
+        if "companyHqGeo" not in criteria.filters:   # konum filtresiz arandi: merkez eslesmeyen kart konum disidir
             filtered_out, away = away, []
         ordered = home + away
     else:
@@ -443,12 +743,13 @@ def format_criteria_plan(understood: str, criteria: Criteria, total: int, sel: S
                          notes: list[str], dry_run: bool) -> str:
     lines = ["", "=" * 60, "PLAN (kesif: olcute gore sirket)", "=" * 60, f"Anlaşılan: {understood.strip() or '-'}",
              "Arama    : tek şirket araması, yalnızca ilk sayfa"]
-    lines += [f"  - {d}" for d in criteria.described]
+    lines += [f"  - {d}" for d in criteria.lines()]
     lines.append(f"Bulunan  : {total} kart; istenen {criteria.count}, seçilen {len(sel.picked)}")
     if sel.picked:
         lines.append("Takip edilecek şirketler:")
         for i, c in enumerate(sel.picked, 1):
-            flag = f"  <- merkez {criteria.location_name} değil" if c in sel.outside else ""
+            flag = ("" if c not in sel.outside else "  <- merkez bilinmiyor" if not c.location
+                    else f"  <- merkez {criteria.location_name} değil")
             lines += [f"  {i}. {c.name} | {c.industry or '-'} | merkez: {c.location or '-'} | {c.followers_text or '-'}{flag}",
                       f"     {c.url}"]
     else:
@@ -456,7 +757,7 @@ def format_criteria_plan(understood: str, criteria: Criteria, total: int, sel: S
     if sel.skipped_following:
         lines.append("Atlananlar (zaten takip ediliyor): " + "; ".join(c.name for c in sel.skipped_following))
     if sel.excluded:
-        lines.append("Elenenler (ölçüte uymuyor):")
+        lines.append("Elenenler:")
         lines += [f"  - {c.name}: {why}" for c, why in sel.excluded]
     if sel.filtered_out:
         lines.append(f"Merkezi {criteria.location_name} olmayanlar (atıldı): " + "; ".join(
