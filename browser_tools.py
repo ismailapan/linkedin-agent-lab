@@ -4,7 +4,7 @@ import json
 import re
 import time
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit
 
 from langchain_core.tools import tool
 from playwright.async_api import Error as PlaywrightError
@@ -93,6 +93,14 @@ def _clean(text: str) -> str:
 ERROR_MARKERS = ["Böyle bir sayfa yok", "This page doesn’t exist", "This page doesn't exist", "Page not found"]
 
 
+AUTH_PATH_RX = re.compile(r"^/(login|uas/|authwall|checkpoint)")
+
+
+def _auth_wall(url: str) -> bool:
+    """Giris/dogrulama sayfasi mi? Sadece adres YOLUNUN basina bakar: /company/loginsoft/ gibi adresler eslesmez."""
+    return bool(AUTH_PATH_RX.match(urlsplit(url).path))
+
+
 async def _page_problem() -> str | None:
     """Acik sayfa bir hata ya da giris sayfasiysa aciklama dondurur, degilse None."""
     url = session.page.url
@@ -102,7 +110,7 @@ async def _page_problem() -> str | None:
         except PlaywrightError:
             pass
         return "HATA: Sayfa izin verilen LinkedIn adreslerinin disina cikti, kapatildi. Bu adrese tekrar gitme."
-    if "/login" in url or "authwall" in url or "/checkpoint" in url:
+    if _auth_wall(url):
         return ("HATA: LinkedIn giris/dogrulama sayfasina yonlendirdi. Oturum gecersiz olabilir. "
                 "Gorevi durdur ve bunu raporla.")
     body = await session.page.locator("body").inner_text()

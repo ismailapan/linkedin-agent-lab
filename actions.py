@@ -12,6 +12,7 @@ Kullanim (dogrudan komut, ek onay sorulmaz):
   python actions.py like    https://www.linkedin.com/in/<kisi> [--dry-run]       (en yeni kendi gonderisi)
   python actions.py like    https://www.linkedin.com/feed/update/<...> [--dry-run]  (belirli bir gonderi)
   python actions.py message https://www.linkedin.com/in/<kisi> --text "Merhaba ..." [--dry-run]
+  python actions.py follow-company https://www.linkedin.com/company/<sirket>/ [--dry-run]
 
 --dry-run: her seyi yapar, son tiklamadan once durur ("prova" doner).
 """
@@ -25,9 +26,10 @@ from dataclasses import dataclass, field
 
 from playwright.async_api import Error as PlaywrightError
 
-from browser_tools import DIALOG_SELECTOR, LOG_FILE, _allowed_url, _goto, _log, _open_dialogs, session
+from browser_tools import DIALOG_SELECTOR, LOG_FILE, _allowed_url, _auth_wall, _goto, _log, _open_dialogs, session
 
-DAILY_LIMITS = {"send_connection": 5, "send_message": 5}   # test asamasi icin dusuk tutuldu
+DAILY_LIMITS = {"send_connection": 5, "send_message": 5,    # test asamasi icin dusuk tutuldu
+                "follow_company": 10}
 WAIT_MS = 10000                                            # bir sonucun gorunmesi icin en fazla bekleme
 # Sayfanin altindaki kucuk "Mesajlasma" kutusu LinkedIn'in sayfa kodunun yuklendigini gosterir. Kod yuklenmeden
 # yapilan tiklamalar bos gidebilir (More menusu acilmaz) ya da baska sayfaya gider (Message -> /messaging/compose/).
@@ -78,7 +80,7 @@ async def _open_profile(page, url: str) -> str:
     if not _allowed_url(url) or "/in/" not in url:
         raise ValueError(f"Gecerli bir LinkedIn profil adresi degil: {url}")
     problem = await _goto(url, 2000)
-    if any(p in page.url for p in ("/login", "authwall", "/checkpoint")):
+    if _auth_wall(page.url):
         raise LinkedInUyari(f"LinkedIn giris/dogrulama sayfasi gosterdi ({page.url.split('?')[0]}). Elle kontrol et.")
     if problem:
         raise RuntimeError(problem)
@@ -372,6 +374,128 @@ async def follow(page, url: str, dry_run: bool = False) -> Result:
         "yapilamadi", f"{name}: tıklandı ama 'Takip ediliyor' görülmedi. Tekrar deneme; profile elle bak."))
 
 
+# ---------------------------------------------------------------- sirket sayfasi
+
+COMPANY_RX = re.compile(r"^https://www\.linkedin\.com/company/([^/?#]+)")
+# Sirket sayfasinda takip durumu AYNI butondadir: "Takip ediliyor" butonuna tiklamak TAKIBI BIRAKIR.
+# Bu yuzden tiklanacak buton yazisi/etiketi bastan sona sabitlenir; "Takip ediliyor" hicbir zaman tiklanmaz.
+CO_FOLLOW_TEXT = re.compile(r"^\s*(Takip Et|Follow)\s*$")
+CO_FOLLOWING_TEXT = re.compile(r"^\s*(Takip ediliyor|Following)\s*$")
+
+
+def company_root(url: str) -> str:
+    """https://www.linkedin.com/company/<ad>/posts/?x -> https://www.linkedin.com/company/<ad>/ (degilse ValueError)."""
+    m = COMPANY_RX.match(url) if _allowed_url(url) else None
+    if not m:
+        raise ValueError(f"Gecerli bir LinkedIn sirket adresi degil: {url}")
+    return f"https://www.linkedin.com/company/{m.group(1)}/"
+
+
+async def _open_company(page, url: str) -> str:
+    """Sirket sayfasini acar; uyarida durur, hatada aciklama dondurur. Basarida sirketin adini dondurur."""
+    url = company_root(url)
+    problem = await _goto(url, 2000)
+    if _auth_wall(page.url):
+        raise LinkedInUyari(f"LinkedIn giris/dogrulama sayfasi gosterdi ({page.url.split('?')[0]}). Elle kontrol et.")
+    if problem:
+        raise RuntimeError(problem)
+    if "/company/" not in page.url:
+        raise RuntimeError(f"Sirket sayfasi acilmadi (acilan: {page.url.split('?')[0]}).")
+    h1 = await _in_top_card(page.locator("main h1"))
+    name = " ".join((await h1.inner_text()).split()) if h1 is not None else ""
+    if not name:   # yedek: "(2) Ravelos: Gönderiler | LinkedIn" -> "Ravelos"
+        name = _name_from_title(await page.title()).split(":")[0].strip()
+    if not name or name.lower() == "linkedin":
+        raise RuntimeError("Sirket adi okunamadi; sayfa tam yuklenmemis olabilir.")
+    await _wait_for({"hazir": lambda: page.locator(OVERLAY_READY).count()}, timeout_ms=HYDRATE_MS)   # gelmezse devam
+    return name
+
+
+def _company_buttons(page, name: str) -> tuple:
+    """(takip et, takip ediliyor) konumlayicilari. Etiketle eslesme ad icerdigi icin tum main'de aranir;
+    sadece yaziyla eslesme ise yalnizca ust bolumde (ilk section) aranir: gonderilerdeki ya da yan
+    sutundaki baska sayfalarin butonlari karismasin."""
+    n = re.escape(name)
+    main, top = page.locator("main"), page.locator("main section").first
+    follow_btn = main.get_by_role("button", name=re.compile(rf"^({n} adlı sayfayı takip edin|Follow {n})$")).or_(
+        top.locator("button").filter(has_text=CO_FOLLOW_TEXT))
+    following = main.get_by_role("button", name=re.compile(rf"^(Takip ediliyor\. {n} adlı|Following,? .*{n})")).or_(
+        top.locator("button").filter(has_text=CO_FOLLOWING_TEXT))
+    return follow_btn, following
+
+
+async def _company_button_info(page) -> str:
+    """Teshis icin: main'deki gorunur butonlarin yazilari (yan sutun haric)."""
+    texts = []
+    buttons = page.locator("main button:visible")
+    for i in range(min(await buttons.count(), 15)):
+        b = buttons.nth(i)
+        if await b.evaluate("e => !!e.closest('aside')"):
+            continue
+        t = " ".join((await b.inner_text()).split()) or (await b.get_attribute("aria-label") or "")
+        if t:
+            texts.append(t[:40])
+    return ", ".join(texts[:8]) or "buton yok"
+
+
+async def view_company(page, url: str) -> Result:
+    """Sirket sayfasini acar ve okur (plan icin). Hicbir seye tiklamaz."""
+    try:
+        name = await _open_company(page, url)
+    except (RuntimeError, ValueError) as e:
+        return _finish("view_company", url, False, Result("yapilamadi", str(e)))
+    follow_btn, following = _company_buttons(page, name)
+    state = await _wait_for({"takip ediliyor": lambda: _in_top_card(following),
+                             "takip edilmiyor": lambda: _in_top_card(follow_btn)})
+    top = page.locator("main section").first
+    text = " ".join((await top.inner_text()).split())[:1500] if await top.count() else ""
+    data = {"name": name, "following": state, "text": text}
+    return _finish("view_company", url, False, Result("yapildi", f"{name} sayfası okundu (takip: {state or 'okunamadı'})", data))
+
+
+async def follow_company(page, url: str, dry_run: bool = False) -> Result:
+    """Sirket sayfasini takip eder ve 'Takip ediliyor' durumunu dogrular. 'Takip ediliyor' butonuna asla tiklamaz."""
+    action = "follow_company"
+    if not dry_run and _done_today(action) >= DAILY_LIMITS[action]:
+        return _finish(action, url, dry_run, Result("yapilamadi", f"Gunluk sinir doldu ({DAILY_LIMITS[action]})."))
+    try:
+        name = await _open_company(page, url)
+    except (RuntimeError, ValueError) as e:
+        return _finish(action, url, dry_run, Result("yapilamadi", str(e)))
+
+    follow_btn, following = _company_buttons(page, name)
+
+    async def top(loc):
+        return await _in_top_card(loc) is not None
+
+    await _wait_for({"hazir": lambda: top(follow_btn.or_(following))})
+    if await _dialog_texts():
+        return _finish(action, url, dry_run, Result(
+            "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+    if await top(following):
+        return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} sayfası zaten takip ediliyor."))
+    target = await _in_top_card(follow_btn)
+    if target is None:
+        return _finish(action, url, dry_run, Result(
+            "yapilamadi", f"{name}: 'Takip Et' bulunamadı (sayfadaki butonlar: {await _company_button_info(page)})."))
+    if dry_run:
+        return _finish(action, url, dry_run, Result("prova", f"{name} için 'Takip Et' bulundu, tıklanmadı."))
+
+    dialogs_before = len(await _dialog_texts())
+    await target.click(timeout=5000)
+
+    async def new_dialog():
+        return len(await _dialog_texts()) > dialogs_before
+
+    seen = await _wait_for({"takip": lambda: top(following), "pencere": new_dialog}, timeout_ms=5000)
+    if seen == "pencere":
+        raise LinkedInUyari(f"Sirket takibi sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
+    if seen == "takip":
+        return _finish(action, url, dry_run, Result("yapildi", f"{name} sayfası takip edildi (Takip ediliyor)."))
+    return _finish(action, url, dry_run, Result(
+        "yapilamadi", f"{name}: tıklandı ama 'Takip ediliyor' görülmedi. Tekrar deneme; sayfaya elle bak."))
+
+
 REACTION_RX = re.compile(r"^(Tepki düğmesi durumu:|Reaction button state:)")
 NO_REACTION_RX = re.compile(r"^(Tepki düğmesi durumu: tepki yok|Reaction button state: no reaction)$", re.I)
 REPOST_RX = re.compile(r"yeniden paylaştı|reposted", re.I)
@@ -419,7 +543,7 @@ async def like_post(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result("yapilamadi", f"Gecerli bir profil ya da gonderi adresi degil: {url}"))
     target_url = url if is_post else url.split("?")[0].rstrip("/") + "/recent-activity/all/"
     problem = await _goto(target_url, 2000)
-    if any(p in page.url for p in ("/login", "authwall", "/checkpoint")):
+    if _auth_wall(page.url):
         raise LinkedInUyari(f"LinkedIn giris/dogrulama sayfasi gosterdi ({page.url.split('?')[0]}). Elle kontrol et.")
     if problem:
         return _finish(action, url, dry_run, Result("yapilamadi", problem))
@@ -636,7 +760,7 @@ async def _history_loaded(bubble) -> bool:
 # ---------------------------------------------------------------- komut satiri
 
 ACTIONS = {"view": view_profile, "connect": send_connection, "follow": follow, "like": like_post,
-           "message": send_message}
+           "message": send_message, "follow-company": follow_company}
 
 
 async def main():
@@ -648,9 +772,15 @@ async def main():
     args = ap.parse_args()
     if args.action == "message" and not (args.text or "").strip():
         ap.error("message için --text gerekli")
-    is_post = args.action == "like" and any(p in args.url for p in POST_PATHS)
-    if not _allowed_url(args.url) or not ("/in/" in args.url or is_post):
-        ap.error(f"gecerli bir LinkedIn profil adresi degil: {args.url}")
+    if args.action == "follow-company":
+        try:
+            company_root(args.url)
+        except ValueError as e:
+            ap.error(str(e))
+    else:
+        is_post = args.action == "like" and any(p in args.url for p in POST_PATHS)
+        if not _allowed_url(args.url) or not ("/in/" in args.url or is_post):
+            ap.error(f"gecerli bir LinkedIn profil adresi degil: {args.url}")
 
     await session.start()
     try:

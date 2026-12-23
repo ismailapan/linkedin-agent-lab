@@ -3,6 +3,7 @@
 Yapay zeka SADECE plani ve mesaj taslagini uretir. Plani kod denetler (izinli islemler, derece,
 gunluk sinir, mesaj uzunlugu); kullanici bir kez onaylar; sonra actions.py'deki sabit fonksiyonlar
 calisir. Islem adresi her zaman komuttaki adrestir; model adres secemez.
+Hedef bir kisi (/in/) ya da bir sirket sayfasi (/company/) olabilir; sirkette tek islem takip etmektir.
 """
 import re
 from dataclasses import dataclass, field
@@ -10,14 +11,15 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from actions import (DAILY_LIMITS, POST_PATHS, LinkedInUyari, Result, _done_today, follow, like_post,
-                     send_connection, send_message)
+from actions import (COMPANY_RX, DAILY_LIMITS, POST_PATHS, LinkedInUyari, Result, _done_today, company_root,
+                     follow, follow_company, like_post, send_connection, send_message)
 from browser_tools import _allowed_url, _log
 
 MAX_DRAFT = 500
 ORDER = ["follow", "like", "connect", "message"]          # plan her zaman bu sirayla calisir
 LABELS = {"follow": "Takip et", "like": "En yeni kendi gönderisini beğen", "connect": "Bağlantı isteği gönder (notsuz)",
           "message": "Mesaj gönder"}
+COMPANY_LABELS = {"follow": "Şirket sayfasını takip et"}
 LIMIT_KEY = {"connect": "send_connection", "message": "send_message"}
 URL_RX = re.compile(r"https?://[^\s\"'<>]+", re.I)
 
@@ -40,20 +42,50 @@ class Checked:
     notes: list[str] = field(default_factory=list)       # modelin notlari
 
 
-def extract_urls(command: str) -> tuple[str, str | None]:
-    """Komuttan TEK profil adresini ve varsa tek gonderi adresini cikarir. Uygun degilse ValueError."""
+def extract_urls(command: str) -> tuple[str, str, str | None]:
+    """Komuttan hedefi cikarir: ("profile", profil, gonderi|None) ya da ("company", sirket, None).
+    Komutta ya TEK profil (istege bagli tek gonderiyle) ya da TEK sirket adresi olmali; degilse ValueError."""
     urls = [u.rstrip(".,;:!?)]}") for u in URL_RX.findall(command)]
     bad = [u for u in urls if not _allowed_url(u)]
     if bad:
         raise ValueError(f"LinkedIn disi ya da gecersiz adres: {bad[0]}")
-    profiles = sorted({u.split("?")[0] for u in urls if "/in/" in u})
-    posts = sorted({u for u in urls if any(p in u for p in POST_PATHS)})
+    # Sirket adresi once ayrilir: /company/<ad>/posts/ adresi bir gonderi DEGILDIR
+    companies = sorted({company_root(u) for u in urls if COMPANY_RX.match(u)})
+    rest = [u for u in urls if not COMPANY_RX.match(u)]
+    profiles = sorted({u.split("?")[0] for u in rest if "/in/" in u})
+    posts = sorted({u for u in rest if any(p in u for p in POST_PATHS)})
+    if companies:
+        if len(companies) > 1 or profiles or posts:
+            raise ValueError("Komutta ya BIR profil ya da BIR sirket adresi olmali; birden fazla hedef icin "
+                             "her birini ayri komutla calistir.")
+        return "company", companies[0], None
+    if not urls:
+        raise ValueError("Komutta LinkedIn adresi yok. Adres vermeden calisan kesif modu ('Ravelos'u takip et', "
+                         "'Istanbul'daki 2 teknoloji sirketinden...') henuz yapim asamasinda. Simdilik komuta "
+                         "profil (/in/...) ya da sirket (/company/...) adresini ekle.")
     if len(profiles) != 1:
-        raise ValueError("Komutta tam olarak BIR profil adresi olmali (https://www.linkedin.com/in/...). "
-                         f"Bulunan: {len(profiles)}")
+        raise ValueError("Komutta tam olarak BIR profil (https://www.linkedin.com/in/...) ya da BIR sirket "
+                         f"(https://www.linkedin.com/company/...) adresi olmali. Bulunan profil: {len(profiles)}")
     if len(posts) > 1:
         raise ValueError("Komutta en fazla bir gonderi adresi olabilir.")
-    return profiles[0], (posts[0] if posts else None)
+    return "profile", profiles[0], (posts[0] if posts else None)
+
+
+def check_company_plan(plan: Plan, following: str | None, dry_run: bool) -> Checked:
+    """Sirket hedefi: tek izinli islem takip. Zaten takip ediliyorsa ya da gunluk sinir dolduysa elenir."""
+    out = Checked(notes=[n.strip() for n in plan.notlar if n and n.strip()])
+    for action in ORDER:
+        if action not in plan.islemler:
+            continue
+        if action != "follow":
+            out.dropped.append(f"{LABELS[action]}: şirket sayfasında yapılamaz; sadece takip edilebilir.")
+        elif following == "takip ediliyor":
+            out.dropped.append("Şirket sayfası zaten takip ediliyor.")
+        elif not dry_run and _done_today("follow_company") >= DAILY_LIMITS["follow_company"]:
+            out.dropped.append(f"{COMPANY_LABELS['follow']}: bugünkü sınır doldu ({DAILY_LIMITS['follow_company']}).")
+        else:
+            out.steps.append("follow")
+    return out
 
 
 def check_plan(plan: Plan, degree: str | None, dry_run: bool) -> Checked:
@@ -88,14 +120,19 @@ def check_plan(plan: Plan, degree: str | None, dry_run: bool) -> Checked:
 
 
 def format_plan(name: str, degree: str | None, understood: str, checked: Checked, post_url: str | None,
-                dry_run: bool) -> str:
-    lines = ["", "=" * 60, "PLAN", "=" * 60,
-             f"Kişi     : {name} ({degree + '. derece' if degree else 'derece okunamadı'}) - profil görüntülendi",
-             f"Anlaşılan: {understood.strip() or '-'}"]
+                dry_run: bool, kind: str = "profile", following: str | None = None) -> str:
+    if kind == "company":
+        who = f"Şirket   : {name} ({following or 'takip durumu okunamadı'}) - sayfa görüntülendi"
+    else:
+        who = f"Kişi     : {name} ({degree + '. derece' if degree else 'derece okunamadı'}) - profil görüntülendi"
+    lines = ["", "=" * 60, "PLAN", "=" * 60, who, f"Anlaşılan: {understood.strip() or '-'}"]
     if checked.steps:
         lines.append("Yapılacaklar:")
         for i, s in enumerate(checked.steps, 1):
-            label = "Belirtilen gönderiyi beğen" if s == "like" and post_url else LABELS[s]
+            if kind == "company":
+                label = COMPANY_LABELS[s]
+            else:
+                label = "Belirtilen gönderiyi beğen" if s == "like" and post_url else LABELS[s]
             lines.append(f"  {i}. {label}")
             if s == "message":
                 # Sadece ASCII cerceve: Windows konsolu (cp1254) kutu cizgisi karakterlerini basamaz
@@ -111,14 +148,20 @@ def format_plan(name: str, degree: str | None, understood: str, checked: Checked
     return "\n".join(lines)
 
 
-async def execute(page, profile_url: str, post_url: str | None, checked: Checked, dry_run: bool) -> list[tuple[str, Result]]:
+async def execute(page, profile_url: str, post_url: str | None, checked: Checked, dry_run: bool,
+                  kind: str = "profile") -> list[tuple[str, Result]]:
     """Onaylanan plani sirayla calistirir. LinkedIn uyarisi gelirse HER SEY durur (kalanlar calismaz).
-    Bir adim 'yapilamadi' ya da 'insan_gerekli' donerse sonraki bagimsiz adimlara gecilir; tekrar denenmez."""
+    Bir adim 'yapilamadi' ya da 'insan_gerekli' donerse sonraki bagimsiz adimlara gecilir; tekrar denenmez.
+    kind == "company" ise profile_url sirket adresidir ve tek adim takip etmektir."""
     results = []
     for step in checked.steps:
-        print(f"\n[ADIM] {LABELS[step]} ...")
+        print(f"\n[ADIM] {(COMPANY_LABELS if kind == 'company' else LABELS)[step]} ...")
         try:
-            if step == "follow":
+            if kind == "company":
+                if step != "follow":   # check_company_plan zaten eler; burasi son emniyet
+                    raise ValueError(f"sirket hedefinde izinsiz adim: {step}")
+                r = await follow_company(page, profile_url, dry_run=dry_run)
+            elif step == "follow":
                 r = await follow(page, profile_url, dry_run=dry_run)
             elif step == "like":
                 r = await like_post(page, post_url or profile_url, dry_run=dry_run)
