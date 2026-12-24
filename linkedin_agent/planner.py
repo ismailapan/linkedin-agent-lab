@@ -11,9 +11,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from actions import (COMPANY_RX, DAILY_LIMITS, POST_PATHS, LinkedInUyari, Result, _done_today, company_root,
+from .actions import (COMPANY_RX, DAILY_LIMITS, POST_PATHS, LinkedInUyari, Result, _done_today, company_root,
                      follow, follow_company, like_post, send_connection, send_message)
-from browser_tools import _allowed_url, _log
+from .browser_tools import _allowed_url, _log
 
 MAX_DRAFT = 500
 ORDER = ["follow", "like", "connect", "message"]          # plan her zaman bu sirayla calisir

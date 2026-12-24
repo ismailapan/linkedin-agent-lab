@@ -11,34 +11,34 @@ durdugu. Gonderi ve mesaj METINLERI kaydedilmez; incelenen kisilerin adlari {KIS
 maskelenir. Cikti inspect_output/ klasorune yazilir.
 
 Kullanim:
-  python inspect_pages.py --baglanti https://www.linkedin.com/in/<1. derece bagantin>
+  python tools/inspect_pages.py --baglanti https://www.linkedin.com/in/<1. derece bagantin>
       [--takip-edilen https://www.linkedin.com/in/<takip ettigin, bagli olmadigin biri>]
       [--begenilen-gonderi https://www.linkedin.com/feed/update/urn:li:activity:<...>]
 
 Kesif modu icin (sirketler; profil/mesaj sayfalari ACILMAZ, hicbir seye tiklanmaz):
-  python inspect_pages.py --sirket-arama "teknoloji"
+  python tools/inspect_pages.py --sirket-arama "teknoloji"
       [--sirket https://www.linkedin.com/company/<takip ettigin bir sirket>/]
       [--sirket https://www.linkedin.com/company/<takip etmedigin bir sirket>/]
   ya da filtreli arama: tarayicida Konum/Sektor/Sirket buyuklugu secip adresi kopyala
   (keywords= kismini silebilirsin):
-  python inspect_pages.py --sirket-arama-url "https://www.linkedin.com/search/results/companies/?companyHqGeo=..."
+  python tools/inspect_pages.py --sirket-arama-url "https://www.linkedin.com/search/results/companies/?companyHqGeo=..."
   Filtre kutusu (sirket aramasinda Konum/Sektor kutusuna yazar, LinkedIn onerisini secer, sonuclari gosterir;
   kisi ya da sirkete dokunmaz):
-  python inspect_pages.py --filtre-kutusu "Ankara" [--filtre-turu konum|sektor] [--oneri-sayisi 1-3]
+  python tools/inspect_pages.py --filtre-kutusu "Ankara" [--filtre-turu konum|sektor] [--oneri-sayisi 1-3]
   -> inspect_output/filtre_kutusu_<tur>.json + filtre_<tur>_1..5.png ekran goruntuleri.
   -> inspect_output/sirket_yapisi.json. Sirket kartlarinin METIN satirlari da kaydedilir
      (sektor, konum, takipci/calisan sayisi gibi herkese acik sirket bilgileri).
 
 Kisi aramasi (hicbir seye tiklanmaz; sirket sayfasi + 2-3 kisi aramasi acilir):
-  python inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ [--kisi-anahtar CEO]
+  python tools/inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ [--kisi-anahtar CEO]
       [--kisi-konum ankara]   (kesif_ayarlari.json'daki konum anahtari)
   Unvan denemesi (ayni sirkette anahtar kelime / unvan filtresi / OR'lu esanlamli arama karsilastirmasi):
-  python inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ --kisi-unvan CEO
+  python tools/inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ --kisi-unvan CEO
       [--kisi-esanlam "Genel Müdür"] [--kisi-esanlam "Chief Executive Officer"]
   Varsayilan roller denemesi (Q46: tum varsayilan roller + esanlamlilari TEK OR'lu aramada korunuyor mu?):
-  python inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ --kisi-varsayilan-roller
+  python tools/inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ --kisi-varsayilan-roller
   Isim aramasi denetimi (adi verilen kisi; hicbir seye tiklanmaz, profil acilmaz):
-  python inspect_pages.py --kisi-isim "Ad Soyad" [--kisi-sirket https://www.linkedin.com/company/<sirket>/]
+  python tools/inspect_pages.py --kisi-isim "Ad Soyad" [--kisi-sirket https://www.linkedin.com/company/<sirket>/]
       [--kisi-konum ankara]
   -> inspect_output/isim_arama_<tarih_saat>.json. Aranan ad ve kart adlari kaydedilmez; her kart icin sadece ad eslesme
      sinifi (tam / tam_ek_kelimeli / kismi / yok / gizli), ad satirindaki ekler ve okunan alanlar yazilir.
@@ -56,6 +56,7 @@ import argparse
 import asyncio
 import json
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -63,9 +64,11 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
-from browser_tools import _allowed_url, _goto, session
-from discovery import _fold as _fold_tr
-from people import parse_person
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # proje koku: linkedin_agent paketi
+
+from linkedin_agent.browser_tools import _allowed_url, _goto, session
+from linkedin_agent.discovery import SETTINGS_FILE, _fold as _fold_tr
+from linkedin_agent.people import parse_person
 
 OUT_DIR = Path("inspect_output")
 MAX_ITEMS = 600
@@ -997,7 +1000,7 @@ async def main():
                 ap.error("--kisi-sirket https://www.linkedin.com/company/<ad>/ biciminde olmali")
         geo = None
         if args.kisi_konum:
-            settings = json.loads(Path(__file__).with_name("kesif_ayarlari.json").read_text(encoding="utf-8"))
+            settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
             konumlar = settings.get("konumlar", {})
             geo = konumlar.get(args.kisi_konum.strip().lower())
             if geo is None:
@@ -1053,7 +1056,7 @@ async def main():
             titles = [" ".join(t.replace('"', "").split())[:40] for t in [args.kisi_unvan, *args.kisi_esanlam]]
             if not all(titles) or len(titles) > 4:
                 ap.error("--kisi-unvan bos olamaz; en fazla 3 --kisi-esanlam")
-        settings = json.loads(Path(__file__).with_name("kesif_ayarlari.json").read_text(encoding="utf-8"))
+        settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         default_roles = None
         if args.kisi_varsayilan_roller:
             if titles or args.kisi_konum:

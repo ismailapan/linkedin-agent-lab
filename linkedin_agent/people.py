@@ -15,9 +15,9 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic import BaseModel, Field
 
-from actions import LinkedInUyari, _wait_for
-from browser_tools import LOG_FILE, _auth_wall, _goto, _log, session
-from discovery import FilterChanged, _fold, norm_name, save_settings
+from .actions import LinkedInUyari, _wait_for
+from .browser_tools import LOG_FILE, _auth_wall, _goto, _log, session
+from .discovery import FilterChanged, _fold, norm_name, save_settings
 
 PEOPLE_SEARCH = "https://www.linkedin.com/search/results/people/"
 PEOPLE_KEYS = ("keywords", "currentCompany", "geoUrn")

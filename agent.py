@@ -42,23 +42,23 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 from playwright.async_api import Error as PlaywrightError
 
-from actions import (DAILY_LIMITS, LinkedInUyari, Result, _done_today, follow, follow_company, send_connection,
+from linkedin_agent.actions import (DAILY_LIMITS, LinkedInUyari, Result, _done_today, follow, follow_company, send_connection,
                      send_message, view_company, view_profile)
-from browser_tools import ALL_TOOLS, READ_ONLY_TOOLS, _log, session
-from discovery import (MAX_COMPANIES, Eleme, FilterChanged, Hedef, HedefIstek, Secim, SektorSecimi, Selection, _card_line, build_criteria,
+from linkedin_agent.browser_tools import ALL_TOOLS, READ_ONLY_TOOLS, _log, session
+from linkedin_agent.discovery import (MAX_COMPANIES, Eleme, FilterChanged, Hedef, HedefIstek, Secim, SektorSecimi, Selection, _card_line, build_criteria,
                        card_record, cards_for_model, code_exclusions, decide, finalize_keywords, format_criteria_plan,
                        format_discovery, learned_entry, load_settings, location_fallback, match_by_name,
                        parse_exclusions, resolve_filter, save_settings, search_companies, sector_fallback,
                        select_companies, settings_for_prompt, use_location, use_sector)
-from people import (MAX_NAME_MATCHES, MAX_PEOPLE, KisiSecimi, MesajTaslagi, PickedPerson, clean_person_name, company_id,
+from linkedin_agent.people import (MAX_NAME_MATCHES, MAX_PEOPLE, KisiSecimi, MesajTaslagi, PickedPerson, clean_person_name, company_id,
                     forget_company_id, in_location, name_match, name_tokens, norm_profile, person_record, role_queries, search_people,
                     term_in)
-from people import cards_for_model as people_for_model
-from people import code_exclusions as people_exclusions
-from people import done_before
-from planner import (LABELS, LIMIT_KEY, MAX_DRAFT, ORDER, URL_RX, Plan, check_company_plan, check_plan, execute,
+from linkedin_agent.people import cards_for_model as people_for_model
+from linkedin_agent.people import code_exclusions as people_exclusions
+from linkedin_agent.people import done_before
+from linkedin_agent.planner import (LABELS, LIMIT_KEY, MAX_DRAFT, ORDER, URL_RX, Plan, check_company_plan, check_plan, execute,
                      extract_urls, format_plan)
-from prompts import (ELEME_PROMPT, KESIF_PROMPT, KISI_MESAJ_PROMPT, KISI_SECIM_PROMPT, PLANNER_PROMPT, SECIM_PROMPT,
+from linkedin_agent.prompts import (ELEME_PROMPT, KESIF_PROMPT, KISI_MESAJ_PROMPT, KISI_SECIM_PROMPT, PLANNER_PROMPT, SECIM_PROMPT,
                      SEKTOR_PROMPT, build_system_prompt)
 
 RUNS_FILE = Path("logs/runs.jsonl")

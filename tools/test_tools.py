@@ -1,8 +1,12 @@
 """Asama 3: Araclari LLM OLMADAN elle test et.
 Agent'a vermeden once 'ellerin' calistigindan emin oluyoruz."""
 import asyncio
+import sys
+from pathlib import Path
 
-from browser_tools import session, open_url, read_page, list_clickables, search_people
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # proje koku: linkedin_agent paketi
+
+from linkedin_agent.browser_tools import session, open_url, read_page, list_clickables, search_people
 
 
 async def main():

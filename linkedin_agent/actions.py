@@ -6,13 +6,13 @@ LinkedIn bir giris/dogrulama sayfasi ya da beklenmeyen bir pencere gosterirse
 LinkedInUyari firlatilir: calistirma durur, uyari asilmaya calisilmaz.
 
 Kullanim (dogrudan komut, ek onay sorulmaz):
-  python actions.py view    https://www.linkedin.com/in/<kisi>
-  python actions.py connect https://www.linkedin.com/in/<kisi> [--dry-run]
-  python actions.py follow  https://www.linkedin.com/in/<kisi> [--dry-run]
-  python actions.py like    https://www.linkedin.com/in/<kisi> [--dry-run]       (en yeni kendi gonderisi)
-  python actions.py like    https://www.linkedin.com/feed/update/<...> [--dry-run]  (belirli bir gonderi)
-  python actions.py message https://www.linkedin.com/in/<kisi> --text "Merhaba ..." [--dry-run]
-  python actions.py follow-company https://www.linkedin.com/company/<sirket>/ [--dry-run]
+  python -m linkedin_agent.actions view    https://www.linkedin.com/in/<kisi>
+  python -m linkedin_agent.actions connect https://www.linkedin.com/in/<kisi> [--dry-run]
+  python -m linkedin_agent.actions follow  https://www.linkedin.com/in/<kisi> [--dry-run]
+  python -m linkedin_agent.actions like    https://www.linkedin.com/in/<kisi> [--dry-run]       (en yeni kendi gonderisi)
+  python -m linkedin_agent.actions like    https://www.linkedin.com/feed/update/<...> [--dry-run]  (belirli bir gonderi)
+  python -m linkedin_agent.actions message https://www.linkedin.com/in/<kisi> --text "Merhaba ..." [--dry-run]
+  python -m linkedin_agent.actions follow-company https://www.linkedin.com/company/<sirket>/ [--dry-run]
 
 --dry-run: her seyi yapar, son tiklamadan once durur ("prova" doner).
 """
@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from playwright.async_api import Error as PlaywrightError
 
-from browser_tools import DIALOG_SELECTOR, LOG_FILE, _allowed_url, _auth_wall, _goto, _log, _open_dialogs, session
+from .browser_tools import DIALOG_SELECTOR, LOG_FILE, _allowed_url, _auth_wall, _goto, _log, _open_dialogs, session
 
 DAILY_LIMITS = {"send_connection": 5, "send_message": 5,    # test asamasi icin dusuk tutuldu
                 "follow_company": 10}

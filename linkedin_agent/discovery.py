@@ -18,14 +18,14 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from pydantic import BaseModel, Field, create_model
 
-from actions import LinkedInUyari, _wait_for, company_root
-from browser_tools import _auth_wall, _goto, _log, session
-from planner import COMPANY_LABELS, Checked
+from .actions import LinkedInUyari, _wait_for, company_root
+from .browser_tools import _auth_wall, _goto, _log, session
+from .planner import COMPANY_LABELS, Checked
 
 MAX_CARDS = 10           # ilk sayfa
 SEARCH_WAIT_MS = 8000
 MAX_COMPANIES = 5        # komut basina en fazla sirket (Q4/Q10)
-SETTINGS_FILE = Path(__file__).with_name("kesif_ayarlari.json")
+SETTINGS_FILE = Path(__file__).resolve().parent.parent / "config" / "kesif_ayarlari.json"
 SEARCH_BASE = "https://www.linkedin.com/search/results/companies/"
 FILTER_KEYS = ("keywords", "companyHqGeo", "industryCompanyVertical", "companySize")
 
