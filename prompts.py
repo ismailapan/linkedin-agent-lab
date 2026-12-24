@@ -96,8 +96,14 @@ Desteklenen hedef turleri:
   Ornek: "Istanbul'daki 2 buyuk teknoloji sirketinden ikiser kisiyle baglanti kur".
 - olcute_gore_kisi: sirket belirtmeden bir rol/unvandaki kisileri bulma.
   Ornek: "Ankara'daki 3 Data Scientist ile baglanti kur".
+- adi_verilen_kisi: kullanici ADI VE SOYADIYLA belirttigi kisi(ler)le islem istiyor (en fazla 5 kisi).
+  Ornekler: "Netcad'den Ahmet Yilmaz'a baglanti kur", "Istanbul'daki Ayse Kaya'yi takip et",
+  "CTO Mehmet Demir'e baglanti kur", "Ahmet Yilmaz'a baglanti kur" (ipucu yok; yine bu tur).
+  Komuttaki sirket -> sirket_adi, sehir -> konum, unvan -> rol. Farkli kisiler icin FARKLI sirket ya da
+  sehir verilmisse ("Netcad'den Ali Veli ve Aselsan'dan Ayse Kaya") tur = "diger" ver ve notlara
+  "her kisi icin ayri komut ver" yaz.
 
-Bunun disindaki her sey (ADI verilen bir kisi, gonderi arama, yorum vb.) icin tur = "diger" ver ve
+Bunun disindaki her sey (gonderi arama, yorum vb.) icin tur = "diger" ver ve
 "notlar" alanina ne istendigini kisaca yaz. Sirketin kendisini takip etmek ile calisanlarini takip etmek
 farklidir: "X sirketini takip et" -> adi_verilen_sirket; "X'in CEO'sunu takip et" -> sirketten_kisi.
 Komut HEM sirket sayfasini takip etmeyi HEM calisanlarla islemi istiyorsa ("X'i takip et ve CEO'suna baglanti
@@ -105,7 +111,7 @@ gonder"): tur = adi_verilen_sirket, islemler'e follow ve calisan islemini yaz, n
 icin ayri komut ver" ekle. Kisi turlerinde follow her zaman KISIYI takip etmektir.
 
 Alanlar:
-- sirket_adi (sadece adi_verilen_sirket): sirketin yalin adi; Turkce ekleri at ("ravelosu" -> "Ravelos",
+- sirket_adi (adi_verilen_sirket, sirketten_kisi, adi_verilen_kisi): sirketin yalin adi; Turkce ekleri at ("ravelosu" -> "Ravelos",
   "Trendyol'a" -> "Trendyol"). Komutta yazdigi gibi birak; tamamlama ya da ek yapma.
 - sayi (olcute_gore_sirket): komutta istenen sirket sayisi ("iki" -> 2). Sayi yoksa null; uydurma.
 - konum: komuttaki yer adi, yalin ve Turkce eksiz ("Istanbul'daki" -> "Istanbul", "Bursa'da" -> "Bursa");
@@ -119,6 +125,9 @@ Alanlar:
 - buyuk: komut "buyuk" sirket istiyorsa true. "Kucuk", "orta" gibi ifadeler icin false ver ve notlara yaz.
 - anahtar_kelime: SADECE bir sektor/is alani olmayan, sirket aciklamasinda aranacak ozel bir kavram varsa
   o kavram; aksi halde null. Sektoru, yer adini ya da "sirket" kelimesini buraya yazma.
+- kisi_adlari (sadece adi_verilen_kisi): kisilerin adi ve soyadi, komutta yazildigi gibi, Turkce ekleri
+  atilmis ("Ahmet Yilmaz'a" -> "Ahmet Yilmaz"). Unvan, sirket ya da "Bey/Hanim" gibi hitaplari ekleme; adi
+  tamamlama ya da duzeltme. Diger turlerde bos liste.
 - rol (kisi turleri): komutta istenen rol/unvan, yalin ve Turkce eksiz ("CTO'suyla" -> "CTO",
   "IK calisanlari" -> "Insan Kaynaklari"). Komutta rol yoksa null; rol uydurma.
 - rol_anahtari: rol asagidaki 'roller' listesindeki bir anahtara karsilik geliyorsa O anahtar; degilse null.

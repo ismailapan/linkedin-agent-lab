@@ -6,6 +6,7 @@ search_people  : kisi aramasinin ILK sayfasi (Q48); LinkedIn filtreleri dusururs
 parse_person   : kart satirlari -> PersonCard (satir sirasi 2026-12-24 denetiminde goruldu).
 code_exclusions: baska sirkette calisan (Q42), rolu gecmiste kalan (Q45/Q55), konum disi kartlar.
 cards_for_model: modele ADSIZ kart listesi (Q49).
+name_match     : adi verilen kisi icin kart adi eslesmesi (2026-12-24 isim denetimi); eslesmeyi kod yapar.
 """
 import json
 import re
@@ -236,11 +237,13 @@ def people_filters(url: str) -> dict:
     return {k: q[k][0] for k in PEOPLE_KEYS if k in q}
 
 
-async def search_people(page, keywords: str, company: str | None = None, geo: str | None = None) -> list[PersonCard]:
-    """Kisi aramasinin ILK sayfasi. Hicbir seye tiklamaz. LinkedIn filtreleri degistirirse FilterChanged."""
+async def search_people(page, keywords: str, company: str | None = None, geo: str | None = None,
+                        log_keywords: str | None = None) -> list[PersonCard]:
+    """Kisi aramasinin ILK sayfasi. Hicbir seye tiklamaz. LinkedIn filtreleri degistirirse FilterChanged.
+    log_keywords: loga anahtar kelime yerine yazilacak (isim aramasinda ad loga gitmez)."""
     session.page = page
     url = people_url(keywords, company, geo)
-    log_args = {"keywords": keywords, "sirket": company, "geo": geo}
+    log_args = {"keywords": log_keywords or keywords, "sirket": company, "geo": geo}
     problem = await _goto(url, 1500)
     if _auth_wall(page.url):
         raise LinkedInUyari(f"LinkedIn giris/dogrulama sayfasi gosterdi ({page.url.split('?')[0]}). Elle kontrol et.")
@@ -268,6 +271,39 @@ async def search_people(page, keywords: str, company: str | None = None, geo: st
 
 
 # ---------------------------------------------------------------- denetim ve model girdisi
+
+# ---------------------------------------------------------------- adi verilen kisi
+
+MAX_NAME_MATCHES = 5      # daha fazla birebir eslesmede liste gosterilmez, daha belirgin ipucu istenir
+HIDDEN_NAMES = ("linkedin uyesi", "linkedin member")
+
+
+def clean_person_name(name: str) -> str | None:
+    """Aranacak ad: 2-5 kelime, en fazla 60 karakter, adres ya da rakam yok. Uymuyorsa None."""
+    n = " ".join(str(name or "").replace('"', "").split())
+    if not n or len(n) > 60 or not 2 <= len(n.split()) <= 5 or re.search(r"\d|/|linkedin\.com", n, re.I):
+        return None
+    return n
+
+
+def name_tokens(text: str) -> list[str]:
+    return re.sub(r"[^\w\s]", " ", _fold(text)).split()
+
+
+def name_match(query: str, card_name: str) -> str | None:
+    """Aranan adin HER kelimesi kart adinda TAM kelime olarak gecmeli (buyuk/kucuk harf, Turkce karakter, noktalama
+    yok sayilir). Doner: 'birebir' | 'ek kelimeli' (ikinci ad, Dr. gibi) | None (kismi eslesme, "LinkedIn Üyesi")."""
+    if _fold(card_name) in HIDDEN_NAMES:
+        return None
+    q, c = name_tokens(query), name_tokens(card_name)
+    if not q or any(t not in c for t in q):
+        return None
+    return "birebir" if len(c) == len(q) else "ek kelimeli"
+
+
+def in_location(card: "PersonCard", tokens: list[str]) -> bool:
+    return any(t and t in norm_name(card.location) for t in tokens)
+
 
 def term_in(text: str, terms: list[str]) -> bool:
     t = _fold(text)

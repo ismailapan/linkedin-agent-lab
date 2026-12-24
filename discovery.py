@@ -482,8 +482,12 @@ def card_record(card: CompanyCard) -> dict:
 class Hedef(BaseModel):
     """Komuttan cikarilan hedef tanimi. Kod tekrar denetler; arama ve adresler kodda."""
     tur: Literal["adi_verilen_sirket", "olcute_gore_sirket", "sirketten_kisi", "olcute_gore_sirketten_kisi",
-                 "olcute_gore_kisi", "diger"] = Field(description="Hedef turu; desteklenmeyen her sey 'diger'")
-    sirket_adi: str | None = Field(default=None, description="adi_verilen_sirket ve sirketten_kisi icin: sirketin yalin adi")
+                 "olcute_gore_kisi", "adi_verilen_kisi", "diger"] = Field(
+        description="Hedef turu; desteklenmeyen her sey 'diger'")
+    sirket_adi: str | None = Field(default=None, description="adi_verilen_sirket, sirketten_kisi ve adi_verilen_kisi "
+                                                             "icin: sirketin yalin adi")
+    kisi_adlari: list[str] = Field(default_factory=list, description="adi_verilen_kisi: kisilerin adi ve soyadi, "
+                                   "Turkce eksiz, en fazla 5; diger turlerde bos")
     rol: str | None = Field(default=None, description="Kisi turlerinde komutta istenen rol/unvan, yalin (CEO, CTO, "
                                                       "Data Scientist); komutta rol yoksa null")
     rol_anahtari: str | None = Field(default=None, description="Rol asagidaki 'roller' listesindeki bir anahtara "

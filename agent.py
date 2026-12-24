@@ -17,6 +17,10 @@ Kesif modu (komutta adres yoksa):
   python agent.py "Ankara'daki 3 Data Scientist'i takip et" [--dry-run]
   -> kisi kesfi: sirket(ler) -> kisi aramasi (ilk sayfa) -> model rolu tasiyanlari secer, kod denetler ->
      tek onay (e / h / "2,3 hariç" / d: mesaj sablonu) -> kisi kisi islem.
+  python agent.py "Netcad'den Ahmet Yilmaz'a baglanti kur" [--dry-run]
+  python agent.py "Istanbul'daki Ayse Kaya'yi takip et" / "CTO Mehmet Demir'e baglanti kur"
+  -> adi verilen kisi: sirket, sehir ya da unvan ipucu zorunlu; her ad icin tek arama, ad eslesmesini kod yapar;
+     ayni adla 2-5 kisi cikarsa numarayla secersin, daha fazlasinda daha belirgin ipucu istenir.
 
 Serbest mod (eski agent: arama, sayfa okuma; tiklama her seferinde ayri onayla):
   python agent.py --serbest "Data Scientist Konya aramasi yap, ilk 3 kisiyi listele"
@@ -46,8 +50,9 @@ from discovery import (MAX_COMPANIES, Eleme, FilterChanged, Hedef, HedefIstek, S
                        format_discovery, learned_entry, load_settings, location_fallback, match_by_name,
                        parse_exclusions, resolve_filter, save_settings, search_companies, sector_fallback,
                        select_companies, settings_for_prompt, use_location, use_sector)
-from people import (MAX_PEOPLE, KisiSecimi, MesajTaslagi, PickedPerson, company_id, forget_company_id, norm_profile,
-                    person_record, role_queries, search_people)
+from people import (MAX_NAME_MATCHES, MAX_PEOPLE, KisiSecimi, MesajTaslagi, PickedPerson, clean_person_name, company_id,
+                    forget_company_id, in_location, name_match, name_tokens, norm_profile, person_record, role_queries, search_people,
+                    term_in)
 from people import cards_for_model as people_for_model
 from people import code_exclusions as people_exclusions
 from people import done_before
@@ -272,7 +277,9 @@ async def run_discovery(command: str, dry_run: bool):
             record["status"] = f"hedef cikarilamadi: {_short(err, 200)}"
             print(f"[HATA] Komut anlasilamadi: {_short(err, 200)}")
             return
-        record["hedef"] = hedef.model_dump(exclude={"anlasilan", "notlar"}, exclude_none=True)
+        record["hedef"] = hedef.model_dump(exclude={"anlasilan", "notlar", "kisi_adlari"}, exclude_none=True)
+        if hedef.kisi_adlari:
+            record["hedef"]["kisi_adi_sayisi"] = len(hedef.kisi_adlari)     # adlar kayda yazilmaz
         name = " ".join((hedef.sirket_adi or "").split())
         if hedef.tur == "adi_verilen_sirket" and name and len(name) <= 80 and not URL_RX.search(name):
             await _named_company(llm, command, hedef, name, dry_run, record)
@@ -280,12 +287,14 @@ async def run_discovery(command: str, dry_run: bool):
             await _criteria_companies(llm, hedef, settings, dry_run, record)
         elif hedef.tur in PERSON_TYPES:
             await _people_discovery(llm, command, hedef, settings, dry_run, record)
+        elif hedef.tur == "adi_verilen_kisi":
+            await _named_people(llm, command, hedef, settings, dry_run, record)
         else:
             record["status"] = "desteklenmeyen kesif"
             print(f"[KESIF] Anlaşılan: {hedef.anlasilan}")
             print("Bu tür komut desteklenmiyor. Adres vermeden çalışanlar: adı verilen şirketi takip etme, ölçüte göre "
                   "şirket takibi, bir şirketin (ya da ölçüte uyan şirketlerin) belirli roldeki çalışanlarıyla işlem ve "
-                  "rol/unvana göre kişi bulma. Adı verilen bir KİŞİ için profil adresini ver. Hiçbir sayfa açılmadı.")
+                  "rol/unvana göre kişi bulma ve adı verilen kişi (şirket, şehir ya da unvanla). Hiçbir sayfa açılmadı.")
             for n in hedef.notlar:
                 print(f"  - {n}")
     except LinkedInUyari as e:
@@ -687,10 +696,13 @@ def _person_steps(picked: list, actions: list[str], dry_run: bool):
             p.steps.append(a)
 
 
+ROLE_SEARCH_LINE = "Arama    : kişi araması yalnızca ilk sayfa; şirket başına en fazla 2 arama"
+NAME_SEARCH_LINE = "Arama    : her ad için tek kişi araması, yalnızca ilk sayfa; ad eşleşmesini kod denetler"
+
+
 def _format_people_plan(understood: str, criteria_lines: list[str], log: dict, picked: list, template: str,
-                        dropped: list[str], notes: list[str], dry_run: bool) -> str:
-    lines = ["", "=" * 60, "PLAN (kesif: kisi)", "=" * 60, f"Anlaşılan: {understood.strip() or '-'}",
-             "Arama    : kişi araması yalnızca ilk sayfa; şirket başına en fazla 2 arama"]
+                        dropped: list[str], notes: list[str], dry_run: bool, search_line: str = ROLE_SEARCH_LINE) -> str:
+    lines = ["", "=" * 60, "PLAN (kesif: kisi)", "=" * 60, f"Anlaşılan: {understood.strip() or '-'}", search_line]
     lines += [f"  - {d}" for d in criteria_lines]
     for name, how in log["companies"]:
         lines.append(f"  - Şirket: {name} (kimlik {how})")
@@ -858,6 +870,15 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
         if not picked:
             log["notes"].append("İstenen rolde kişi bulunamadı (yalnızca ilk sayfa; arama genişletilmedi).")
 
+    await _plan_and_run_people(llm, command, hedef.anlasilan, criteria, settings, picked, actions, log, dropped,
+                               notes, dry_run, record)
+
+
+async def _plan_and_run_people(llm, command: str, understood: str, criteria, settings: dict, picked: list,
+                               actions: list[str], log: dict, dropped: list[str], notes: list[str], dry_run: bool,
+                               record: dict, search_line: str = ROLE_SEARCH_LINE):
+    """Kisi listesi hazir olduktan sonrasi (kisi kesfi ve adi verilen kisi ortak): kisi basina adimlar -> mesaj
+    taslagi -> plan -> TEK onay (e / h / '2,4 hariç' / d) -> kisi kisi sabit islemler; LinkedIn uyarisinda hepsi durur."""
     _person_steps(picked, actions, dry_run)
     template = ""
     if any("message" in p.steps for p in picked):
@@ -872,11 +893,13 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
                     p.dropped.append(f"Mesaj: {problem}")
             template = ""
     record.update(kisiler=[person_record(p.card) | {"adimlar": p.steps} for p in picked],
-                  elenen_kisi=len(log["excluded"]), aramalar=[s[1:4] for s in log["searches"]],
+                  elenen_kisi=len(log["excluded"]),
+                  aramalar=log.get("record_searches") or [s[1:4] for s in log["searches"]],
                   sirketler=[name for name, _ in log["companies"]],
                   elenenler=[[co, why] for _, co, why in log["excluded"]],     # kisi adi yok
                   elenen_sirketler=log.get("co_excluded", []))
-    show = lambda: print(_format_people_plan(hedef.anlasilan, criteria.lines(), log, picked, template, dropped, notes, dry_run))
+    show = lambda: print(_format_people_plan(understood, criteria.lines(), log, picked, template, dropped, notes, dry_run,
+                                             search_line))
     show()
     unsaved = " Yeni öğrenilen filtreler kaydedilmedi." if criteria.new_entries else ""
     if not any(p.steps for p in picked):
@@ -940,6 +963,162 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
             print(f"  {p.card.name[:30]:<30} {SHORT[step]:<10} {r.status if r else 'calistirilmadi'}")
     record["results"] = [[p.card.url, s, r.status] for p, s, r in results]
     record["status"] = "durdu" if stopped else "tamamlandi"
+
+
+# ---------------------------------------------------------------- adi verilen kisi
+
+async def _pick_person(name: str, matches: list):
+    """Ayni adla 2-5 kisi: kullanici numarayla secer ya da bu adi atlar."""
+    print(f"\n[KİŞİ] '{name}' adıyla {len(matches)} kişi eşleşti:")
+    for i, (c, how) in enumerate(matches, 1):
+        print(f"  {i}. {c.name} ({c.degree + '. derece' if c.degree else 'derece ?'}) | {c.headline or '-'} | {c.location or '-'}")
+        if c.current:
+            print(f"     Mevcut: {c.current}")
+        print(f"     {c.url}")
+    while True:
+        answer = await asyncio.to_thread(_ask, f"Hangisi? [1-{len(matches)} / h: bu adı atla]: ")
+        if answer.isdigit() and 1 <= int(answer) <= len(matches):
+            return matches[int(answer) - 1][0]
+        if answer.isdigit():
+            print("Geçersiz numara.")
+            continue
+        return None
+
+
+async def _named_people(llm, command: str, hedef, settings: dict, dry_run: bool, record: dict):
+    """Adi verilen kisi(ler). Ipucu zorunlu: sirket, sehir ya da unvan. Her ad icin TEK arama: ad + sirket kimligi;
+    sirket yoksa ad + konum; yalniz unvan varsa sadece ad. Ad eslesmesini kod yapar (birebir / ek kelimeli), unvan ve
+    (filtre kurulamadiysa) konum kodla suzulur. Rol aramasindaki sirket/gecmis elemeleri UYGULANMAZ: sirket filtresi
+    LinkedIn'de. 0 eslesme -> bulunamadi, 1 -> plana, 2-5 -> kullanici secer, 5'ten fazla -> daha belirgin ipucu.
+    Ad modele ya da kayda gitmez (komut metni haric); sonrasi kisi kesfiyle ayni plan ve tek onay."""
+    print(f"[KESIF] Anlaşılan: {hedef.anlasilan}")
+    dropped, notes = [], [n.strip() for n in hedef.notlar if n and n.strip()]
+    if "like" in hedef.islemler:
+        dropped.append("Beğeni: keşifte yapılmaz; kişinin profil adresiyle ayrı komut ver.")
+    actions = [a for a in ORDER if a in hedef.islemler and a in PERSON_STEPS]
+    names, bad, keys = [], [], set()
+    for raw in hedef.kisi_adlari:
+        n = clean_person_name(raw)
+        if n is None:
+            bad.append(" ".join(str(raw).split())[:60])
+        elif " ".join(name_tokens(n)) not in keys:
+            keys.add(" ".join(name_tokens(n)))
+            names.append(n)
+    if bad:
+        notes.append("Ad ve soyad olarak anlaşılamadı, aranmadı: " + ", ".join(bad) + ".")
+    if len(names) > MAX_PEOPLE:
+        notes.append(f"Komut başına en fazla {MAX_PEOPLE} kişi; ilk {MAX_PEOPLE} ad arandı.")
+        names = names[:MAX_PEOPLE]
+    if not names:
+        record["status"] = "isim yok"
+        print("Komutta kişinin adı ve soyadı anlaşılamadı (örnek: \"Netcad'den Ahmet Yılmaz'a bağlantı kur\"). "
+              "Hiçbir sayfa açılmadı.")
+        return
+    if not actions:
+        record["status"] = "yapilacak islem yok"
+        print("Komutta kişiler için işlem (takip, bağlantı, mesaj) yok; hiçbir sayfa açılmadı.")
+        for x in dropped + notes:
+            print(f"  - {x}")
+        return
+    company_name = " ".join((hedef.sirket_adi or "").split())
+    if len(company_name) > 80 or URL_RX.search(company_name):
+        company_name = ""
+    role = " ".join((hedef.rol or "").split())[:40]
+    criteria = build_criteria(hedef, settings)
+    criteria.pending.pop("sektor", None)                  # yalnizca konum kullanilir
+    for k in ("industryCompanyVertical", "companySize"):
+        criteria.filters.pop(k, None)
+    for k in ("sektor", "buyukluk", "kelime"):
+        criteria.described.pop(k, None)
+    criteria.words, criteria.keywords = [], ""
+    has_loc = bool(criteria.filters.get("companyHqGeo") or criteria.pending.get("konum"))
+    if not (company_name or has_loc or role):
+        record["status"] = "ipucu yok"
+        print("Aynı adı taşıyan çok kişi olabilir: komuta şirket, şehir ya da unvan ekle "
+              "(örnek: \"Netcad'den Ahmet Yılmaz'a bağlantı kur\"). Hiçbir sayfa açılmadı.")
+        return
+    terms = role_queries(settings, role, hedef.rol_anahtari, hedef.rol_esanlamlilari)[0].terms if role else []
+    record["isim_arama"] = {"ad_sayisi": len(names), "sirket": bool(company_name), "konum": has_loc, "unvan": role or None}
+    log = {"companies": [], "searches": [], "excluded": [], "notes": [], "record_searches": []}
+
+    await session.start()
+    cid = cached = None
+    company_label, geo, loc_tokens = "", None, None
+    if company_name:
+        card, how = await _pick_named_company(llm, command, company_name, record)
+        if card is None:
+            record["status"] = "sirket yok"
+            print(f"[SONUC YOK] {how}; kişi araması yapılmadı.")
+            return
+        notes.append(f"Şirket eşleşmesi: {card.name} — {how}.")
+        cid, cached = await company_id(session.page, card.url, settings)
+        if not cid:
+            record["status"] = "sirket kimligi yok"
+            print(f"[YAPILAMADI] {card.name}: şirket kimliği okunamadı; kişi araması yapılmadı.")
+            return
+        log["companies"].append([card.name, "kayıtlı" if cached else "sayfadan okundu"])
+        company_label, company_url = card.name, card.url
+        if has_loc:
+            notes.append("Şirket verildiği için şehir aramada kullanılmadı.")
+        criteria.pending.pop("konum", None)
+        criteria.filters.pop("companyHqGeo", None)
+        criteria.described.pop("konum", None)
+    else:
+        base = len(criteria.notes)
+        if "konum" in criteria.pending:
+            await _learn_filter(llm, criteria, "konum", criteria.pending["konum"], record)
+        notes += criteria.notes[base:]
+        geo = (criteria.filters.get("companyHqGeo") or [None])[0]
+        loc_tokens = criteria.location_tokens if (criteria.location_tokens and not geo) else None
+        if geo:
+            criteria.described["konum"] = f"Konum filtresi: {criteria.location_name} (kişinin konumu)"
+        elif loc_tokens:
+            criteria.described["konum"] = f"Konum: {criteria.location_name} (filtre yok; kişinin konum satırı kodla süzülür)"
+    if role:
+        criteria.described["unvan"] = f"Unvan: {', '.join(terms)} (aramaya eklenmez; kartın unvan satırında aranır)"
+
+    seen, picked = set(), []
+    for i, name in enumerate(names, 1):
+        try:
+            cards = await search_people(session.page, name, cid, geo, log_keywords=f"{{ad {i}}}")
+        except FilterChanged as e:
+            if not cid or not cached or "currentCompany" not in e.changed:
+                raise
+            forget_company_id(settings, company_url)        # eskimis kimlik: bir kez sayfadan yeniden okunur
+            log["notes"].append(f"{company_label}: kayıtlı şirket kimliği geçersizdi; sayfadan yeniden okundu.")
+            cid, cached = await company_id(session.page, company_url, settings)
+            if not cid:
+                record["status"] = "sirket kimligi yok"
+                print(f"[YAPILAMADI] {company_label}: şirket kimliği okunamadı.")
+                return
+            cards = await search_people(session.page, name, cid, geo, log_keywords=f"{{ad {i}}}")
+        by_name = [(c, how) for c in cards if (how := name_match(name, c.name))]
+        matches = [(c, how) for c, how in by_name if c.url not in seen
+                   and (not terms or term_in(c.headline, terms) or term_in(c.current, terms))
+                   and (not loc_tokens or in_location(c, loc_tokens))]
+        log["searches"].append([company_label, "İsim", name, len(cards)])
+        log["record_searches"].append([f"ad {i}", len(cards), len(by_name), len(matches)])   # ad kayda yazilmaz
+        if not matches:
+            why = (f"adla eşleşen {len(by_name)} kişiden hiçbiri unvan/konum ipucuna uymadı" if by_name
+                   else "ilk sayfada adla eşleşen kişi yok")
+            log["notes"].append(f"{name}: bulunamadı ({why}); arama genişletilmedi.")
+            continue
+        if len(matches) > MAX_NAME_MATCHES:
+            log["notes"].append(f"{name}: {len(matches)} kişi eşleşti; daha belirgin bir ipucu ver (şirket, şehir ya da unvan).")
+            continue
+        if len(matches) == 1:
+            c, how = matches[0]
+            reason = f"ad eşleşmesi: {how}" + ("; unvan uyuyor" if terms else "")
+        else:
+            c = await _pick_person(name, matches)
+            if c is None:
+                log["notes"].append(f"{name}: {len(matches)} eşleşmeden seçim yapılmadı.")
+                continue
+            reason = f"ad eşleşmesi: {len(matches)} kişiden kullanıcı seçti"
+        seen.add(c.url)
+        picked.append(PickedPerson(c, company_label, reason))
+    await _plan_and_run_people(llm, command, hedef.anlasilan, criteria, settings, picked, actions, log, dropped,
+                               notes, dry_run, record, NAME_SEARCH_LINE)
 
 
 async def run_free(task: str, allow_click: bool):
