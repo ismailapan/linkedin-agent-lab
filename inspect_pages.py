@@ -37,6 +37,11 @@ Kisi aramasi (hicbir seye tiklanmaz; sirket sayfasi + 2-3 kisi aramasi acilir):
       [--kisi-esanlam "Genel Müdür"] [--kisi-esanlam "Chief Executive Officer"]
   Varsayilan roller denemesi (Q46: tum varsayilan roller + esanlamlilari TEK OR'lu aramada korunuyor mu?):
   python inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ --kisi-varsayilan-roller
+  Isim aramasi denetimi (adi verilen kisi; hicbir seye tiklanmaz, profil acilmaz):
+  python inspect_pages.py --kisi-isim "Ad Soyad" [--kisi-sirket https://www.linkedin.com/company/<sirket>/]
+      [--kisi-konum ankara]
+  -> inspect_output/isim_arama_<tarih_saat>.json. Aranan ad ve kart adlari kaydedilmez; her kart icin sadece ad eslesme
+     sinifi (tam / tam_ek_kelimeli / kismi / yok / gizli), ad satirindaki ekler ve okunan alanlar yazilir.
   -> inspect_output/kisi_arama.json. Kisi adlari {KISI}, profil adresleri /in/{PROFIL-n} olarak maskelenir,
      ortak baglanti satirlari atilir, ekran goruntusu alinmaz. Unvan/konum satirlari kalir.
   Her --kisi-sirket calismasinin sonunda (Q52): kartlarda "ACoA..." kodlu bir profil adresi varsa ILKI acilir
@@ -51,6 +56,7 @@ import argparse
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 
 from urllib.parse import parse_qs, quote, urlsplit
@@ -58,6 +64,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 from playwright.async_api import Error as PlaywrightError
 
 from browser_tools import _allowed_url, _goto, session
+from discovery import _fold as _fold_tr
+from people import parse_person
 
 OUT_DIR = Path("inspect_output")
 MAX_ITEMS = 600
@@ -442,6 +450,123 @@ async def inspect_people(page, company_url: str, keyword: str, geo: dict | None,
                          "acilan_yol": urlsplit(page.url).path, "title": _mask_words(await page.title(), names),
                          "filtre_cubugu": _mask_words(bar, names), "kartlar": cards}
     results["9_acoa_profil"] = await _open_acoa(page, acoa)
+    return {"notlar": notes, "sayfalar": results}
+
+
+HIDDEN_NAMES = {"linkedin uyesi", "linkedin member"}
+HIDDEN_WORDS = HIDDEN_NAMES | {"linkedin", "uyesi", "member"}
+TR_ASCII = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+
+def _name_tokens(text: str) -> list[str]:
+    """Ad karsilastirmasi: buyuk/kucuk harf, Turkce karakter ve noktalama yok sayilir."""
+    return re.sub(r"[^\w\s]", " ", _fold_tr(text)).split()
+
+
+def _name_class(query: str, card_name: str) -> str:
+    """tam | tam_ek_kelimeli (ikinci ad, Dr., PhD gibi fazladan kelime) | kismi | yok | gizli ("LinkedIn Üyesi")."""
+    if _fold_tr(card_name) in HIDDEN_NAMES:
+        return "gizli"
+    q, c = _name_tokens(query), _name_tokens(card_name)
+    hits = sum(1 for t in q if t in c)
+    if q and hits == len(q):
+        return "tam" if len(c) == len(q) else "tam_ek_kelimeli"
+    return "kismi" if hits else "yok"
+
+
+def _name_line_extras(line: str) -> list[str]:
+    """Ad satirindaki (derece oncesi) ekler; adin kendisi kaydedilmez."""
+    first = re.sub(r"\s*[•·].*$", "", line).strip()
+    out = []
+    if "," in first:
+        out.append("virgul")
+    if re.search(r"[()\[\]]", first):
+        out.append("parantez")
+    if re.search(r"[^\w\s.,'’()\[\]-]", first):
+        out.append("simge/emoji")
+    return out
+
+
+async def inspect_name(page, name: str, company_url: str | None, geo: dict | None) -> dict:
+    """Isimle kisi aramasi denetimi. Sadece acar, kaydirir, okur; hicbir seye tiklamaz, profil acmaz.
+    1) keywords=ad  2) keywords="ad" (tirnakli)  3) Turkce karaktersiz ad (farkliysa)
+    4) ad + sirket (--kisi-sirket; kimlik sirket sayfasindan)  5) ad + konum (--kisi-konum)
+    Kaydedilen: kartin ad eslesme sinifi (ad yok), parse_person ile okunan alanlar, ad satirindaki ekler.
+    Ayni profil tum aramalarda ayni PROFIL-n numarasini alir (adres yok)."""
+    session.page = page
+    results, notes = {}, {}
+    ascii_name = name.translate(TR_ASCII)
+    searches = [("1_isim", name, {}), ("2_isim_tirnakli", f'"{name}"', {})]
+    if ascii_name != name:
+        searches.append(("3_isim_turkce_karaktersiz", ascii_name, {}))
+    if company_url:
+        problem = await _goto(company_url, 3000)
+        if problem:
+            notes["0_sirket_sayfasi"] = problem
+        else:
+            company_id, _, source = _company_id_from_links(await page.evaluate(COMPANY_PEOPLE_LINKS_JS))
+            results["0_sirket_sayfasi"] = {"secilen_kimlik": company_id, "kimlik_kaynagi": source}
+            if company_id:
+                searches.append(("4_isim_sirket", name, {"currentCompany": [company_id]}))
+            else:
+                notes["0_sirket_sayfasi"] = "sirket kimligi bulunamadi; ad + sirket aramasi yapilmadi"
+    if geo:
+        searches.append(("5_isim_konum", name, {"geoUrn": [geo["geo"]]}))
+
+    masks = {name: "{ARANAN AD}", f'"{name}"': "{ARANAN AD, tirnakli}", ascii_name: "{ARANAN AD, Turkce karaktersiz}"}
+    words = {w for n in (name, ascii_name) for w in n.split()}
+    query_words = sorted(words | {w.upper() for w in words} | {w.capitalize() for w in words}, key=len, reverse=True)
+
+    def hide(filters: dict) -> dict:
+        return {k: (masks.get(v, "{BASKA IFADE}") if k == "keywords" else v) for k, v in filters.items()}
+
+    numbers = {}   # profil yolu -> n (aramalar arasinda ayni kisi ayni numara)
+    for sname, kw, filters in searches:
+        url = _people_url(kw, filters)
+        problem = await _goto(url, 3000)
+        if problem:
+            notes[sname] = problem
+            continue
+        await _scroll(page, 2)
+        raw_cards = await page.evaluate(PEOPLE_CARDS_JS, 10)
+        got = _people_filters(page.url)
+        cards, counts, exact_at, all_names = [], {}, [], list(query_words)
+        for pos, raw in enumerate(raw_cards, 1):
+            no = numbers.setdefault(raw["path"], len(numbers) + 1)
+            masked, names = _mask_people_cards([raw], no)
+            all_names += [n for n in names if _fold_tr(n) not in HIDDEN_WORDS]   # "LinkedIn Üyesi" ad degil
+            parsed = parse_person(no, raw)
+            pname = parsed.name if parsed else ""
+            cls = _name_class(name, pname) if pname and pname != "?" else "ad_okunamadi"
+            counts[cls] = counts.get(cls, 0) + 1
+            if cls in ("tam", "tam_ek_kelimeli"):
+                exact_at.append(pos)
+            card = masked[0]
+            card.update({"sira": pos, "ad_eslesmesi": cls, "ad_kelime_sayisi": len(_name_tokens(pname)),
+                         "ad_satiri_ekleri": _name_line_extras(raw["lines"][0]) if raw.get("lines") else [],
+                         "okunan": ({"derece": parsed.degree, "dugme": parsed.button, "unvan_var": bool(parsed.headline),
+                                     "konum_var": bool(parsed.location), "mevcut_var": bool(parsed.current),
+                                     "gecmis_var": bool(parsed.past)} if parsed else None),
+                         "satirlar": _mask_words(card["satirlar"], query_words),
+                         "dugmeler": _mask_words(card["dugmeler"], query_words)})
+            cards.append(card)
+        bar = await page.evaluate(SEARCH_BAR_JS)
+        results[sname] = {"istenen_filtreler": hide(_people_filters(url)), "acilan_filtreler": hide(got),
+                          "anahtar_kelime_korundu": got.get("keywords", "") == kw,
+                          "acilan_yol": urlsplit(page.url).path,
+                          "title": _mask_words(await page.title(), all_names),
+                          "filtre_cubugu": _mask_words(bar, all_names),
+                          "kart_sayisi": len(cards), "eslesme_sayilari": counts,
+                          "tam_eslesen_siralar": exact_at, "kartlar": cards}
+
+    first = results.get("1_isim", {}).get("kartlar", [])
+    target = [c["no"] for c in first if c["ad_eslesmesi"] in ("tam", "tam_ek_kelimeli")]
+    compare = {"1_isimde_tam_eslesen_profiller": [f"PROFIL-{n}" for n in target]}
+    for sname, pg in results.items():
+        if sname[0] in "2345" and "kartlar" in pg:
+            seen = {c["no"] for c in pg["kartlar"]}
+            compare[f"{sname}_icinde_bulunanlar"] = [f"PROFIL-{n}" for n in target if n in seen]
+    results["9_karsilastirma"] = compare
     return {"notlar": notes, "sayfalar": results}
 
 
@@ -855,7 +980,63 @@ async def main():
     ap.add_argument("--kisi-esanlam", action="append", default=[], help="unvanin esanlamlisi (en fazla 3), ornegin 'Genel Müdür'")
     ap.add_argument("--kisi-varsayilan-roller", action="store_true",
                     help="Q46 denemesi: kesif_ayarlari.json'daki varsayilan roller (ve Q44 esanlamlilari) tek OR'lu aramada")
+    ap.add_argument("--kisi-isim", help="isimle kisi aramasi denetimi, ornegin 'Ad Soyad' "
+                                        "(--kisi-sirket ve --kisi-konum ile daraltilabilir)")
     args = ap.parse_args()
+    if args.kisi_isim is not None:
+        name = " ".join(args.kisi_isim.replace('"', "").split())
+        if not name or len(name) > 60 or len(name.split()) > 5:
+            ap.error("--kisi-isim bos olamaz; en fazla 60 karakter ve 5 kelime")
+        if (args.baglanti or args.sirket_arama or args.sirket_arama_url or args.sirket or args.filtre_kutusu
+                or args.kisi_unvan or args.kisi_esanlam or args.kisi_varsayilan_roller):
+            ap.error("--kisi-isim yalnizca --kisi-sirket ve --kisi-konum ile birlikte kullanilir")
+        company_url = None
+        if args.kisi_sirket:
+            company_url = args.kisi_sirket.strip()
+            if not (_allowed_url(company_url) and "/company/" in company_url):
+                ap.error("--kisi-sirket https://www.linkedin.com/company/<ad>/ biciminde olmali")
+        geo = None
+        if args.kisi_konum:
+            settings = json.loads(Path(__file__).with_name("kesif_ayarlari.json").read_text(encoding="utf-8"))
+            konumlar = settings.get("konumlar", {})
+            geo = konumlar.get(args.kisi_konum.strip().lower())
+            if geo is None:
+                ap.error(f"--kisi-konum ayarda yok; olanlar: {', '.join(konumlar)}")
+        await session.start()
+        try:
+            report = await inspect_name(session.page, name, company_url, geo)
+        finally:
+            await session.stop()
+        OUT_DIR.mkdir(exist_ok=True)
+        out = OUT_DIR / f"isim_arama_{time.strftime('%Y%m%d_%H%M%S')}.json"   # calistirmalar birbirini silmesin
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+        for sname, pg in report["sayfalar"].items():
+            if sname.startswith("0_"):
+                print(f"{sname}: kimlik={pg['secilen_kimlik']} ({pg['kimlik_kaynagi']})")
+                continue
+            if sname.startswith("9_"):
+                print(f"{sname}:")
+                for k, v in pg.items():
+                    print(f"   {k}: {v}")
+                continue
+            print(f"{sname}: istenen {pg['istenen_filtreler']}")
+            print(f"   acilan  {pg['acilan_filtreler']} yol={pg['acilan_yol']} "
+                  f"anahtar_kelime_korundu={pg['anahtar_kelime_korundu']}")
+            if pg["istenen_filtreler"] != pg["acilan_filtreler"]:
+                print("   [!] LinkedIn filtreleri degistirdi")
+            print(f"   sonuc satiri: {pg['filtre_cubugu']['sonuc_satiri']!r}")
+            print(f"   {pg['kart_sayisi']} kart | eslesme: {pg['eslesme_sayilari']} | "
+                  f"tam eslesen siralar: {pg['tam_eslesen_siralar']}")
+            for c in pg["kartlar"]:
+                ok = c["okunan"] or {}
+                extras = ", " + "/".join(c["ad_satiri_ekleri"]) if c["ad_satiri_ekleri"] else ""
+                print(f"     {c['sira']:>2}. {c['profil']} ({c['profil_kimlik_turu']}) [{c['ad_eslesmesi']}, "
+                      f"{c['ad_kelime_sayisi']} kelime{extras}] derece={ok.get('derece')} dugme={ok.get('dugme')!r} "
+                      f"mevcut={ok.get('mevcut_var')} | " + " / ".join(c["satirlar"][1:5]))
+        for sname, note in report["notlar"].items():
+            print(f"[NOT] {sname}: {note}")
+        print(f"\nKaydedildi: {out}  (aranan ad ve kart adlari yok)")
+        return
     if args.kisi_sirket is not None:
         if args.baglanti or args.sirket_arama or args.sirket_arama_url or args.sirket or args.filtre_kutusu:
             ap.error("--kisi-sirket diger seceneklerle birlikte kullanilmaz")
