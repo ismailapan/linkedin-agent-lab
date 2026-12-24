@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 
 from actions import LinkedInUyari, _wait_for, company_root
 from browser_tools import _auth_wall, _goto, _log, session
@@ -50,6 +50,7 @@ def settings_for_prompt(settings: dict) -> str:
     """Modele sadece anahtar ve okunur ad gider; kimlik numaralari gitmez."""
     lines = ["konumlar:"] + [f"  {k}: {v['ad']}" for k, v in settings.get("konumlar", {}).items()]
     lines += ["sektorler:"] + [f"  {k}: {v['ad']}" for k, v in settings.get("sektorler", {}).items()]
+    lines += ["roller:"] + [f"  {k}: {v['ad']}" for k, v in settings.get("roller", {}).items()]
     return "\n".join(lines)
 
 # Kartlar: her /company/ linki icin en yakin liste ogesi. Yan sutun (aside) atlanir.
@@ -480,9 +481,17 @@ def card_record(card: CompanyCard) -> dict:
 
 class Hedef(BaseModel):
     """Komuttan cikarilan hedef tanimi. Kod tekrar denetler; arama ve adresler kodda."""
-    tur: Literal["adi_verilen_sirket", "olcute_gore_sirket", "diger"] = Field(
-        description="Hedef turu; desteklenmeyen her sey 'diger'")
-    sirket_adi: str | None = Field(default=None, description="Sadece adi_verilen_sirket icin: sirketin yalin adi")
+    tur: Literal["adi_verilen_sirket", "olcute_gore_sirket", "sirketten_kisi", "olcute_gore_sirketten_kisi",
+                 "olcute_gore_kisi", "diger"] = Field(description="Hedef turu; desteklenmeyen her sey 'diger'")
+    sirket_adi: str | None = Field(default=None, description="adi_verilen_sirket ve sirketten_kisi icin: sirketin yalin adi")
+    rol: str | None = Field(default=None, description="Kisi turlerinde komutta istenen rol/unvan, yalin (CEO, CTO, "
+                                                      "Data Scientist); komutta rol yoksa null")
+    rol_anahtari: str | None = Field(default=None, description="Rol asagidaki 'roller' listesindeki bir anahtara "
+                                                               "karsilik geliyorsa O anahtar; degilse null")
+    rol_esanlamlilari: list[str] = Field(default_factory=list, description="rol_anahtari null ise rolun en fazla 3 "
+                                         "esanlamlisi ya da cevirisi (unvan olarak); aksi halde bos")
+    kisi_sayisi: int | None = Field(default=None, description="Sirketli kisi turlerinde SIRKET BASINA kisi sayisi "
+                                    "('ikiser kisi' -> 2); olcute_gore_kisi'de toplam kisi sayisi; yoksa null")
     sayi: int | None = Field(default=None, description="olcute_gore_sirket: komutta istenen sirket sayisi; yoksa null")
     konum: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki yer adi, yalin (Istanbul); yoksa null")
     konum_anahtari: str | None = Field(default=None, description="Ayar listesindeki konum anahtari; listede yoksa null")
@@ -495,6 +504,12 @@ class Hedef(BaseModel):
         default_factory=list, description="Komutta acikca istenen islemler")
     anlasilan: str = Field(description="Komuttan ne anladigin, tek kisa cumle (Turkce)")
     notlar: list[str] = Field(default_factory=list, description="Yapilamayacak istekler ve nedenleri")
+
+
+# Modele giden surum: TUM alanlar zorunlu (bos deger null / [] / false). Varsayilanli (istege bagli) alan sayisi
+# artinca API "Schema is too complex" diye reddediyor (2026-12-24 denendi); kod icinde Hedef kullanilir.
+HedefIstek = create_model("Hedef", __doc__=Hedef.__doc__,
+                          **{n: (f.annotation, Field(description=f.description)) for n, f in Hedef.model_fields.items()})
 
 
 class SektorSecimi(BaseModel):
@@ -704,7 +719,7 @@ def code_exclusions(cards: list[CompanyCard], criteria: Criteria) -> dict[int, s
 
 
 def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme | None, limit: int,
-                     code_excluded: dict[int, str] | None = None) -> Selection:
+                     code_excluded: dict[int, str] | None = None, skip_following: bool = True) -> Selection:
     """Q11/Q27 kurallari: kodun ve modelin elediklerini cikar; zaten takip edilenleri atla; merkezi konumla
     eslesenler once (takipciye gore), digerleri (merkezi baska yerde ya da bilinmeyen, Q37) sadece yetmezse.
     Konum filtresi yoksa (Q32) merkez eslesmeyenler atilir."""
@@ -713,8 +728,8 @@ def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme 
     reasons.update({n: why for n, why in (code_excluded or {}).items() if n in numbers})
     excluded = [(c, reasons[c.no]) for c in cards if c.no in reasons]
     rest = [c for c in cards if c.no not in reasons]
-    skipped = [c for c in rest if c.following == "takip ediliyor"]
-    rest = [c for c in rest if c.following != "takip ediliyor"]
+    skipped = [c for c in rest if skip_following and c.following == "takip ediliyor"]
+    rest = [c for c in rest if c not in skipped]   # kisi kesfinde takip edilen sirket de aday (skip_following=False)
     by_followers = lambda c: -(c.followers or 0)
     filtered_out = []
     if criteria.location_tokens:

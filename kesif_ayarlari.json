@@ -1,5 +1,5 @@
 {
-  "_aciklama": "Kesif modu ayarlari. Kimlikler LinkedIn'in arama filtre kutusundan otomatik ogrenilir ve plan onaylaninca buraya yazilir (elle de eklenebilir); tahminle eklenmez. LinkedIn kayitli bir kimligi kabul etmezse kayit silinip yeniden ogrenilir. 'eslesme': kart merkez satirinda aranacak kelimeler (buyuk/kucuk harf ve Turkce karakter fark etmez).",
+  "_aciklama": "Kesif modu ayarlari. Kimlikler LinkedIn'in arama filtre kutusundan otomatik ogrenilir ve plan onaylaninca buraya yazilir (elle de eklenebilir); tahminle eklenmez. LinkedIn kayitli bir kimligi kabul etmezse kayit silinip yeniden ogrenilir. 'eslesme': kart merkez satirinda aranacak kelimeler (buyuk/kucuk harf ve Turkce karakter fark etmez). 'roller': kisi aramasinda kullanilan rol gruplari (terimler OR ile aranir; en fazla 6 terim/100 karakter). 'varsayilan_roller': komutta rol yoksa sirayla aranacak gruplar (sirket basina en fazla ilk ikisi). 'sirket_kimlikleri': sirket sayfasindan okunan sayisal kimlikler (otomatik).",
   "konumlar": {
     "istanbul": {
       "ad": "İstanbul, Türkiye",
@@ -63,11 +63,44 @@
   },
   "varsayilan_sirket_sayisi": 3,
   "varsayilan_roller": [
-    "Kurucu",
-    "Co-Founder",
-    "CEO",
-    "CTO",
-    "İnsan Kaynakları",
-    "Talent Acquisition"
-  ]
+    "ust yonetim",
+    "cto",
+    "ik"
+  ],
+  "roller": {
+    "ust yonetim": {
+      "ad": "Üst yönetim (Kurucu / CEO)",
+      "terimler": [
+        "Kurucu",
+        "Founder",
+        "Co-Founder",
+        "CEO",
+        "Genel Müdür",
+        "Chief Executive Officer"
+      ]
+    },
+    "cto": {
+      "ad": "CTO",
+      "terimler": [
+        "CTO",
+        "Chief Technology Officer",
+        "Teknoloji Direktörü"
+      ]
+    },
+    "ik": {
+      "ad": "İnsan Kaynakları",
+      "terimler": [
+        "İnsan Kaynakları",
+        "Talent Acquisition",
+        "HR",
+        "Human Resources"
+      ]
+    }
+  },
+  "varsayilan_kisi_sayisi": 3,
+  "sirket_kimlikleri": {
+    "aselsan": "9612",
+    "netcad-yazilim": "960599",
+    "ikas-com": "11529916"
+  }
 }

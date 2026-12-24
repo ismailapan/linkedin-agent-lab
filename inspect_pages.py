@@ -877,7 +877,9 @@ async def main():
         if args.kisi_varsayilan_roller:
             if titles or args.kisi_konum:
                 ap.error("--kisi-varsayilan-roller, --kisi-unvan ve --kisi-konum ile birlikte calistirilmaz")
-            default_roles = [" ".join(str(r).replace('"', "").split())[:40] for r in settings.get("varsayilan_roller", [])]
+            groups = settings.get("roller", {})   # varsayilan_roller artik grup anahtari: her grubun ilk terimi
+            raw = [groups[r]["terimler"][0] if r in groups else r for r in settings.get("varsayilan_roller", [])]
+            default_roles = [" ".join(str(r).replace('"', "").split())[:40] for r in raw]
             default_roles = [r for r in default_roles if r] or [syn[0] for syn in ROLE_SYNONYMS.values()]
         geo = None
         if args.kisi_konum:
