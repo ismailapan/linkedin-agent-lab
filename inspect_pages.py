@@ -29,6 +29,22 @@ Kesif modu icin (sirketler; profil/mesaj sayfalari ACILMAZ, hicbir seye tiklanma
   -> inspect_output/sirket_yapisi.json. Sirket kartlarinin METIN satirlari da kaydedilir
      (sektor, konum, takipci/calisan sayisi gibi herkese acik sirket bilgileri).
 
+Kisi aramasi (hicbir seye tiklanmaz; sirket sayfasi + 2-3 kisi aramasi acilir):
+  python inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ [--kisi-anahtar CEO]
+      [--kisi-konum ankara]   (kesif_ayarlari.json'daki konum anahtari)
+  Unvan denemesi (ayni sirkette anahtar kelime / unvan filtresi / OR'lu esanlamli arama karsilastirmasi):
+  python inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ --kisi-unvan CEO
+      [--kisi-esanlam "Genel Müdür"] [--kisi-esanlam "Chief Executive Officer"]
+  Varsayilan roller denemesi (Q46: tum varsayilan roller + esanlamlilari TEK OR'lu aramada korunuyor mu?):
+  python inspect_pages.py --kisi-sirket https://www.linkedin.com/company/<sirket>/ --kisi-varsayilan-roller
+  -> inspect_output/kisi_arama.json. Kisi adlari {KISI}, profil adresleri /in/{PROFIL-n} olarak maskelenir,
+     ortak baglanti satirlari atilir, ekran goruntusu alinmaz. Unvan/konum satirlari kalir.
+  Her --kisi-sirket calismasinin sonunda (Q52): kartlarda "ACoA..." kodlu bir profil adresi varsa ILKI acilir
+  (sadece goruntuleme, hicbir dugmeye dokunulmaz) ve hangi bicim adrese yonlendigi raporlanir (adres yazilmaz).
+
+Sirket aramasi (--sirket-arama / --sirket-arama-url) kartlarinda sirketin sayisal kimligi aranir; kimligi olan
+ILK kartin sirket sayfasi acilip "Daha fazla calisan ara" baglantisindaki kimlikle karsilastirilir (Q52).
+
 Not: mesaj penceresini acmak, o kisiden gelen okunmamis mesajlari "okundu" yapabilir.
 """
 import argparse
@@ -125,7 +141,13 @@ COMPANY_CARDS_JS = r"""
     const lines = card.innerText.split('\n').map(l => short(l, 120)).filter(Boolean).slice(0, 12);
     const buttons = [...card.querySelectorAll('button,[role=button]')].slice(0, 4)
       .map(b => ({ text: short(b.innerText, 40), label: short(b.getAttribute('aria-label'), 140) }));
-    cards.push({ url, lines, buttons, card: card.tagName.toLowerCase() + (card.getAttribute('role') ? `[${card.getAttribute('role')}]` : '') });
+    // sayisal kimlik adaylari: kart HTML'indeki urn'ler, kimlik tasiyan baglantilar, sayisal sirket adresi
+    const urns = [...new Set(card.outerHTML.match(/urn:li:(?:fsd_company|fs_normalized_company|fs_miniCompany|company|organization|fsd_organization):\d+/g) || [])].slice(0, 5);
+    const idLinks = [...new Set([...card.querySelectorAll('a[href]')].map(x => x.href)
+      .filter(h => /currentCompany|companyId|facetCurrentCompany|[?&]company=|\/company\/\d+/.test(h))
+      .map(h => h.replace(/^https:\/\/www\.linkedin\.com/, '').slice(0, 200)))].slice(0, 3);
+    cards.push({ url, lines, buttons, card: card.tagName.toLowerCase() + (card.getAttribute('role') ? `[${card.getAttribute('role')}]` : ''),
+                 kimlik_adaylari: { urn: urns, baglantilar: idLinks } });
     if (cards.length >= maxCards) break;
   }
   return cards;
@@ -139,6 +161,328 @@ COMPANY_TOP_JS = r"""
   return sec ? sec.innerText.split('\n').map(l => l.replace(/\s+/g, ' ').trim().slice(0, 120)).filter(Boolean).slice(0, 15) : [];
 }
 """
+
+
+# Sirket sayfasindaki kisi aramasina giden baglantilar (adreste sadece sirket kimligi olur) ve sayfadaki
+# sirket kimlikleri (urn:li:fsd_company:123). Kisisel bilgi tasiyan baglanti yazilari {SOSYAL} olur.
+COMPANY_PEOPLE_LINKS_JS = r"""
+() => {
+  const short = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const social = /çalışıyor|work here|bağlantı|connection|takip ediyor|follows?/i;
+  const out = [];
+  for (const a of document.querySelectorAll('a[href*="/search/results/people"], a[href*="/people/"]')) {
+    const r = a.getBoundingClientRect(), text = short(a.innerText, 100), label = short(a.getAttribute('aria-label'), 140);
+    out.push({ href: a.href.replace(/^https:\/\/www\.linkedin\.com/, '').slice(0, 300), gorunur: r.width > 0 && r.height > 0,
+               text: social.test(text) ? '{SOSYAL}' : text, label: social.test(label) ? '{SOSYAL}' : label,
+               aside: !!a.closest('aside') });
+    if (out.length >= 12) break;
+  }
+  const urns = [...new Set(document.documentElement.innerHTML.match(/urn:li:(?:fsd_company|organization|company):\d+/g) || [])];
+  return { baglantilar: out, kimlikler: urns.slice(0, 8) };
+}
+"""
+
+# Kisi arama kartlari: her kartin ilk /in/ baglantisi, satirlari, karttaki ad baglantilarinin yazilari (maskelemek
+# icin) ve dugmeler. Ayni karttaki baska /in/ baglantilari (ortak baglantilar) ayri kart sayilmaz.
+PEOPLE_CARDS_JS = r"""
+(maxCards) => {
+  const root = document.querySelector('main') || document.body;
+  const short = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const seenCards = new Set(), cards = [];
+  for (const a of root.querySelectorAll('a[href*="/in/"]')) {
+    if (a.closest('aside')) continue;
+    let card = a.closest('li,[role=listitem]');
+    if (!card) { card = a; for (let i = 0; i < 8 && card.parentElement && card.innerText.length < 60; i++) card = card.parentElement; }
+    if (seenCards.has(card)) continue;
+    seenCards.add(card);
+    const u = new URL(a.href, location.href);
+    const names = [...card.querySelectorAll('a[href*="/in/"]')].flatMap(x => (x.innerText || '').split('\n'))
+      .map(t => short(t, 80)).filter(Boolean);
+    const buttons = [...card.querySelectorAll('button,[role=button],a[href*="/messaging/"],a[href*="/preload/"]')].slice(0, 6)
+      .map(b => ({ tag: b.tagName.toLowerCase(), text: short(b.innerText, 40), label: short(b.getAttribute('aria-label'), 160),
+                   href: b.tagName === 'A' ? new URL(b.href, location.href).pathname.slice(0, 40) : undefined }));
+    cards.push({ path: u.pathname.replace(/\/$/, ''), params: [...u.searchParams.keys()], lines: card.innerText.split('\n').map(l => short(l, 160)).filter(Boolean).slice(0, 12),
+                 names, buttons, card: card.tagName.toLowerCase() + (card.getAttribute('role') ? `[${card.getAttribute('role')}]` : '') });
+    if (cards.length >= maxCards) break;
+  }
+  return cards;
+}
+"""
+
+# Kisi aramasinin filtre cubugu ve sonuc sayisi: sonuc kartlarinin DISINDAKI gorunur dugmeler/girisler
+SEARCH_BAR_JS = r"""
+() => {
+  const root = document.querySelector('main') || document.body;
+  const short = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const items = [];
+  for (const e of document.querySelectorAll('button,[role=button],input,a[href*="/search/results/"]')) {
+    if (!vis(e) || e.closest('li,[role=listitem],aside,footer,header')) continue;
+    items.push({ tag: e.tagName.toLowerCase(), text: short(e.innerText || e.value, 60), label: short(e.getAttribute('aria-label'), 120),
+                 expanded: e.getAttribute('aria-expanded') || undefined, placeholder: e.getAttribute('placeholder') || undefined });
+    if (items.length >= 30) break;
+  }
+  const count = (root.innerText.split('\n').map(l => short(l, 80)).find(l => /\d.*(sonuç|results?)/i.test(l)) || '');
+  return { ogeler: items, sonuc_satiri: count };
+}
+"""
+
+PEOPLE_SEARCH = "https://www.linkedin.com/search/results/people/"
+PEOPLE_FILTERS = ("keywords", "currentCompany", "geoUrn", "network", "titleFreeText", "company", "origin")
+MUTUAL_RX = re.compile(r"ortak bağlantı|ortak bağlantınız|mutual connection|bağlantınız|takip ediyor|follows", re.I)
+
+
+def _people_filters(url: str) -> dict:
+    query = parse_qs(urlsplit(url).query)
+    return {k: query[k][0] for k in PEOPLE_FILTERS if k in query}
+
+
+def _people_url(keywords: str, filters: dict, plain: dict | None = None) -> str:
+    """filters: liste degerli parametreler (JSON), plain: duz metin parametreler (titleFreeText gibi)."""
+    params = {"keywords": keywords} if keywords else {}
+    params.update({k: v for k, v in (plain or {}).items() if v})
+    params.update({k: json.dumps(v, separators=(",", ":")) for k, v in filters.items()})
+    params["origin"] = "FACETED_SEARCH"
+    return PEOPLE_SEARCH + "?" + "&".join(f"{k}={quote(v)}" for k, v in params.items())
+
+
+LABEL_NAME_RX = re.compile(r"^(.+?) adlı kullanıcı|^(?:Invite|Follow|Message) (.+?)(?: to connect)?$")
+
+
+def _mask_words(value, names: list[str]):
+    """Adlari yalnizca TAM KELIME olarak {KISI} yapar ("kur" -> "kurmak" icinde degismez)."""
+    names = sorted({n for n in names if n}, key=len, reverse=True)
+    if not names:
+        return value
+    rx = re.compile(r"(?<!\w)(" + "|".join(re.escape(n) for n in names) + r")(?!\w)")
+    def walk(v):
+        if isinstance(v, str):
+            return rx.sub("{KISI}", v)
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        if isinstance(v, dict):
+            return {k: walk(x) for k, x in v.items()}
+        return v
+    return walk(value)
+
+
+def _card_names(c: dict) -> set[str]:
+    """Kartin sahibinin adi: kartin ILK satiri ("Ad Soyad • 2." -> "Ad Soyad") ve dugme etiketindeki
+    "X adlı kullanıcıyı ..." kismi. Kart butunuyle profil baglantisinin icinde oldugu icin baglanti yazisi
+    ad olarak KULLANILMAZ (unvan/konum satirlari da icinde)."""
+    names = set()
+    lines = c.get("lines", [])
+    if lines:
+        first = re.sub(r"\s*[•·].*$", "", lines[0]).strip()
+        if first and len(first) <= 60:
+            names.add(first)
+    for b in c.get("buttons", []):
+        m = LABEL_NAME_RX.match(b.get("label") or "")
+        if m and (m.group(1) or m.group(2)):
+            names.add((m.group(1) or m.group(2)).strip())
+    for n in list(names):
+        names.update(w for w in n.split() if len(w) >= 3)
+    return names
+
+
+def _mask_people_cards(cards: list[dict], start: int = 1) -> tuple[list[dict], list[str]]:
+    """Kisi kartlarini maskeler: adlar {KISI} (tam kelime), profil adresi /in/{PROFIL-n}, ortak baglanti
+    satirlari atilir. Doner: (maskeli kartlar, maskelenen adlar - ayni sayfanin diger kisimlari icin)."""
+    out, all_names = [], []
+    for n, c in enumerate(cards, start):
+        names = sorted(_card_names(c), key=len, reverse=True)
+        all_names += names
+        slug = c["path"].split("/in/")[-1]
+        lines = ["{ORTAK BAGLANTI / SOSYAL SATIR}" if MUTUAL_RX.search(l) else l for l in c.get("lines", [])]
+        out.append({"no": n, "profil": f"/in/{{PROFIL-{n}}}", "profil_kimlik_turu": "ACoA kodu" if slug.startswith("ACoA") else "ozel ad",
+                    "adres_parametreleri": c.get("params", []), "kart": c.get("card"),
+                    "satirlar": _mask_words(lines, names), "dugmeler": _mask_words(c.get("buttons", []), names)})
+    return out, all_names
+
+
+def _or_query(terms: list[str]) -> str:
+    """['CEO', 'Genel Müdür'] -> 'CEO OR "Genel Müdür"' (bosluklu ve tireli terimler tirnakli)."""
+    return " OR ".join(f'"{t}"' if (" " in t or "-" in t) else t for t in terms)
+
+
+# Q44 esanlamli listesi (kodlamada ayar dosyasina tasinacak). Anahtar: varsayilan rol grubu.
+ROLE_SYNONYMS = {
+    "Kurucu": ["Kurucu", "Founder", "Co-Founder", "Kurucu Ortak"],
+    "CEO": ["CEO", "Genel Müdür", "Chief Executive Officer"],
+    "CTO": ["CTO", "Chief Technology Officer", "Teknoloji Direktörü"],
+    "İK": ["İnsan Kaynakları", "Talent Acquisition", "HR"],
+}
+
+
+def _fold(t: str) -> str:
+    return " ".join(t.replace("İ", "i").replace("I", "i").lower().replace("ı", "i").split())
+
+
+def _matched_terms(lines: list[str], terms: list[str]) -> list[str]:
+    """Kart satirlarinda (tam kelime/ifade olarak) gecen arama terimleri."""
+    text = _fold(" | ".join(lines))
+    return [t for t in terms if re.search(r"(?<!\w)" + re.escape(_fold(t)) + r"(?!\w)", text)]
+
+
+def _expand_roles(roles: list[str]) -> list[str]:
+    """Ayardaki roller + Q44 esanlamlilari (rol hangi grubun listesindeyse o grubun tamami), tekrarsiz."""
+    out = []
+    for role in roles:
+        group = next((syn for g, syn in ROLE_SYNONYMS.items() if _fold(role) in (_fold(g), *map(_fold, syn))), [role])
+        out += [role, *group]
+    return list(dict.fromkeys(out))
+
+
+def _company_id_from_links(info: dict) -> tuple[str | None, list[str], str | None]:
+    """COMPANY_PEOPLE_LINKS_JS ciktisindan sirket kimligi: (kimlik, baglantidaki kimlikler, kaynak)."""
+    ids = []
+    for link in info["baglantilar"]:
+        raw = parse_qs(urlsplit(link["href"]).query).get("currentCompany", [""])[0]
+        try:
+            ids += [str(x) for x in json.loads(raw)] if raw else []
+        except ValueError:
+            pass
+    urn_ids = [u.rsplit(":", 1)[1] for u in info["kimlikler"]]
+    company_id = ids[0] if ids else (urn_ids[0] if urn_ids else None)
+    source = "calisanlar baglantisi" if ids else "sayfa kaynagi (urn)" if urn_ids else None
+    return company_id, ids, source
+
+
+def _card_id_candidates(card: dict) -> list[str]:
+    """Sirket kartindaki kimlik adaylarindan sayilar (sirayla, tekrarsiz)."""
+    found = []
+    cand = card.get("kimlik_adaylari") or {}
+    for u in cand.get("urn", []):
+        found.append(u.rsplit(":", 1)[1])
+    for h in cand.get("baglantilar", []):
+        q = parse_qs(urlsplit(h).query)
+        for key in ("currentCompany", "companyId", "facetCurrentCompany", "company"):
+            for raw in q.get(key, []):
+                found += re.findall(r"\d{2,}", raw)
+        m = re.search(r"/company/(\d+)", h)
+        if m:
+            found.append(m.group(1))
+    return list(dict.fromkeys(found))
+
+
+def _path_kind(path: str) -> str:
+    if not path.startswith("/in/"):
+        return "profil degil: " + (path.strip("/").split("/")[0] or "/")
+    return "ACoA kodu" if path[4:].startswith("ACoA") else "ozel ad"
+
+
+async def inspect_people(page, company_url: str, keyword: str, geo: dict | None,
+                         titles: list[str] | None = None, default_roles: list[str] | None = None) -> dict:
+    """Kisi aramasi denetimi (Q28 dahil). Sadece acar, kaydirir, okur; hicbir seye tiklamaz.
+    1) sirket sayfasi: kisi aramasina giden baglantilar ve sirket kimligi
+    default_roles varsa (Q46, hepsi + sirket): 2) varsayilan roller OR  3) roller + Q44 esanlamlilari OR
+    titles varsa (Q40 unvan denemesi, hepsi + sirket): 2) keywords=unvan  3) titleFreeText=unvan
+       4) keywords=unvan OR esanlamlar  5) titleFreeText=unvan OR esanlamlar
+    hicbiri yoksa: 2) anahtar kelime + sirket  3) + konum  4) anahtar kelime + konum (sirketsiz)
+    Son olarak (Q52) kartlardaki ilk "ACoA" kodlu profil acilir, yonlendigi adresin BICIMI kaydedilir."""
+    session.page = page
+    results, notes = {}, {}
+    problem = await _goto(company_url, 3000)
+    company_id = None
+    if problem:
+        notes["1_sirket_sayfasi"] = problem
+    else:
+        info = await page.evaluate(COMPANY_PEOPLE_LINKS_JS)
+        company_id, ids, source = _company_id_from_links(info)
+        results["1_sirket_sayfasi"] = {"url": page.url.split("?")[0], "title": await page.title(), **info,
+                                       "baglantidaki_kimlikler": ids, "secilen_kimlik": company_id,
+                                       "kimlik_kaynagi": source}
+        if company_id is None:
+            notes["1_sirket_sayfasi"] = "sirket kimligi bulunamadi (kisi aramasi baglantisi ve urn yok)"
+
+    searches = []    # (ad, anahtar kelime, liste filtreleri, duz filtreler)
+    terms = []       # kartlarda hangi terimin gectigini saymak icin
+    if default_roles:
+        expanded = _expand_roles(default_roles)
+        terms = expanded
+        if company_id:
+            co = {"currentCompany": [company_id]}
+            searches += [("2_varsayilan_roller", _or_query(default_roles), co, {}),
+                         ("3_varsayilan_roller_esanlamli", _or_query(expanded), co, {})]
+    elif titles:
+        terms = titles
+        if company_id:
+            co = {"currentCompany": [company_id]}
+            searches += [("2_anahtar_kelime", titles[0], co, {}), ("3_unvan_filtresi", "", co, {"titleFreeText": titles[0]})]
+            if len(titles) > 1:
+                orq = _or_query(titles)
+                searches += [("4_anahtar_kelime_veya", orq, co, {}), ("5_unvan_filtresi_veya", "", co, {"titleFreeText": orq})]
+    else:
+        if company_id:
+            searches.append(("2_kisi_sirket", keyword, {"currentCompany": [company_id]}, {}))
+            if geo:
+                searches.append(("3_kisi_sirket_konum", keyword, {"currentCompany": [company_id], "geoUrn": [geo["geo"]]}, {}))
+        if geo:
+            searches.append(("4_kisi_konum", keyword, {"geoUrn": [geo["geo"]]}, {}))
+    next_no, acoa = 1, None
+    for name, kw, filters, plain in searches:
+        url = _people_url(kw, filters, plain)
+        problem = await _goto(url, 3000)
+        if problem:
+            notes[name] = problem
+            continue
+        await _scroll(page, 2)
+        raw_cards = await page.evaluate(PEOPLE_CARDS_JS, 10)
+        cards, names = _mask_people_cards(raw_cards, next_no)
+        for raw, card in zip(raw_cards, cards):
+            if terms:
+                card["eslesen_terimler"] = _matched_terms(card["satirlar"], terms)
+            if acoa is None and raw["path"].startswith("/in/ACoA"):
+                acoa = {"raw": raw, "no": card["no"], "arama": name}
+        next_no += len(cards)
+        bar = await page.evaluate(SEARCH_BAR_JS)
+        got = _people_filters(page.url)
+        results[name] = {"istenen_filtreler": _people_filters(url), "acilan_filtreler": got,
+                         "anahtar_kelime_uzunlugu": len(kw), "anahtar_kelime_korundu": got.get("keywords", "") == kw,
+                         "acilan_yol": urlsplit(page.url).path, "title": _mask_words(await page.title(), names),
+                         "filtre_cubugu": _mask_words(bar, names), "kartlar": cards}
+    results["9_acoa_profil"] = await _open_acoa(page, acoa)
+    return {"notlar": notes, "sayfalar": results}
+
+
+async def _open_acoa(page, acoa: dict | None) -> dict:
+    """Q52: "ACoA" kodlu kart adresi acilinca nereye gidiyor? Sadece goruntuleme; hicbir dugmeye dokunulmaz.
+    Kaydedilen: adres BICIMLERI (ACoA / ozel ad), ayni kisi mi (ad karsilastirmasi), canonical bicimi. Adres ve ad yok."""
+    if acoa is None:
+        return {"durum": "kartlarda ACoA kodlu profil adresi yoktu; profil acilmadi"}
+    raw = acoa["raw"]
+    problem = await _goto("https://www.linkedin.com" + raw["path"] + "/", 3000)
+    out = {"kart_no": acoa["no"], "arama": acoa["arama"], "kart_adres_bicimi": _path_kind(raw["path"])}
+    if problem:
+        return {**out, "durum": problem}
+    path = urlsplit(page.url).path.rstrip("/")
+    canonical = await page.evaluate("() => (document.querySelector('link[rel=canonical]') || {}).href || ''")
+    title_name = re.sub(r"^\(\d+\)\s*", "", await page.title()).split("|")[0].strip()
+    names = _card_names(raw)
+    return {**out, "durum": "acildi",
+            "yonlenen_adres_bicimi": _path_kind(path),
+            "adres_degisti": path != raw["path"].rstrip("/"),
+            "canonical_bicimi": _path_kind(urlsplit(canonical).path.rstrip("/")) if canonical else "yok",
+            "baslik_karttaki_adla_ayni": bool(title_name) and title_name in names,
+            "adres_parametreleri": sorted(parse_qs(urlsplit(page.url).query))}
+
+
+async def _verify_card_id(page, cards: list[dict]) -> dict:
+    """Q52: karttaki kimlik, sirket sayfasindaki "Daha fazla calisan ara" kimligiyle ayni mi? Kimligi olan ILK kartin
+    sayfasi acilir (sadece okunur). Kartlarin hicbirinde kimlik yoksa sayfa acilmaz."""
+    with_id = [(n, c) for n, c in enumerate(cards, 1) if c["kimlikler"]]
+    out = {"kimligi_olan_kart": len(with_id), "kart_sayisi": len(cards)}
+    if not with_id:
+        return {**out, "durum": "kartlarda sayisal kimlik yok; sirket sayfasi acilmadi"}
+    n, card = with_id[0]
+    problem = await _goto("https://www.linkedin.com" + card["url"] + "/", 3000)
+    if problem:
+        return {**out, "kart_no": n, "durum": problem}
+    page_id, _, source = _company_id_from_links(await page.evaluate(COMPANY_PEOPLE_LINKS_JS))
+    return {**out, "kart_no": n, "sirket": card["url"], "kart_kimlikleri": card["kimlikler"],
+            "sayfa_kimligi": page_id, "sayfa_kimlik_kaynagi": source,
+            "durum": "eslesti" if page_id and page_id == card["kimlikler"][0]
+                     else "kartta var ama ilk aday degil" if page_id in card["kimlikler"] else "eslesmedi"}
 
 
 async def inspect_companies(page, keywords: str | None, company_urls: list[str],
@@ -158,6 +502,9 @@ async def inspect_companies(page, keywords: str | None, company_urls: list[str],
             dump["istenen_adres"] = search_url
             dump["acilan_adres"] = page.url  # arama adresinde kisisel bilgi yok, sadece filtreler
             dump["kartlar"] = await page.evaluate(COMPANY_CARDS_JS, 12)
+            for c in dump["kartlar"]:
+                c["kimlikler"] = _card_id_candidates(c)
+            dump["kimlik_dogrulama"] = await _verify_card_id(page, dump["kartlar"])
             results["7_sirket_arama"] = dump
     for i, url in enumerate(company_urls, 1):
         name = f"8_sirket_sayfasi_{i}"
@@ -465,8 +812,11 @@ def _summary(report: dict) -> list[str]:
                     lines.append(f"   [!] LinkedIn filtreleri degistirdi; istenen: {want}")
             for n, c in enumerate(dump["kartlar"][:10], 1):
                 lines.append(f"   {n:>2}. {c['url']} | " + " / ".join(c["lines"][:6]))
+                lines.append(f"       kimlik adaylari: {c.get('kimlikler') or '-'} {c.get('kimlik_adaylari') or ''}")
                 if n <= 3:
                     lines += [f"       buton: {b['text']!r} etiket: {b['label']!r}" for b in c["buttons"]]
+        if "kimlik_dogrulama" in dump:
+            lines.append(f"   KART KIMLIGI DOGRULAMA: {dump['kimlik_dogrulama']}")
         if "ust_bolum" in dump:
             lines.append(f"{name}: {dump['url']} | " + " / ".join(dump["ust_bolum"][:8]))
             follow = [i for f in dump["frames"] for i in f["items"] if i.get("kind") == "oge"
@@ -498,7 +848,80 @@ async def main():
     ap.add_argument("--filtre-turu", choices=("konum", "sektor"), default="konum", help="hangi filtre (varsayilan konum)")
     ap.add_argument("--oneri-sayisi", type=int, choices=(1, 2, 3), default=1,
                     help="filtre kutusunda kac oneri secilsin (coklu secim denemesi, varsayilan 1)")
+    ap.add_argument("--kisi-sirket", help="kisi aramasi denetimi: calisanlari aranacak sirketin sayfasi")
+    ap.add_argument("--kisi-anahtar", default="CEO", help="kisi aramasindaki anahtar kelime (varsayilan CEO)")
+    ap.add_argument("--kisi-konum", help="kesif_ayarlari.json'daki konum anahtari (ornegin ankara); Q28 denemesi")
+    ap.add_argument("--kisi-unvan", help="unvan denemesi (Q40): anahtar kelime / unvan filtresi / OR'lu arama, ornegin CEO")
+    ap.add_argument("--kisi-esanlam", action="append", default=[], help="unvanin esanlamlisi (en fazla 3), ornegin 'Genel Müdür'")
+    ap.add_argument("--kisi-varsayilan-roller", action="store_true",
+                    help="Q46 denemesi: kesif_ayarlari.json'daki varsayilan roller (ve Q44 esanlamlilari) tek OR'lu aramada")
     args = ap.parse_args()
+    if args.kisi_sirket is not None:
+        if args.baglanti or args.sirket_arama or args.sirket_arama_url or args.sirket or args.filtre_kutusu:
+            ap.error("--kisi-sirket diger seceneklerle birlikte kullanilmaz")
+        url = args.kisi_sirket.strip()
+        if not (_allowed_url(url) and "/company/" in url):
+            ap.error("--kisi-sirket https://www.linkedin.com/company/<ad>/ biciminde olmali")
+        keyword = " ".join(args.kisi_anahtar.split())[:60]
+        titles = None
+        if args.kisi_unvan is not None or args.kisi_esanlam:
+            if args.kisi_unvan is None:
+                ap.error("--kisi-esanlam sadece --kisi-unvan ile kullanilir")
+            if args.kisi_konum:
+                ap.error("--kisi-unvan denemesi --kisi-konum ile birlikte calistirilmaz")
+            titles = [" ".join(t.replace('"', "").split())[:40] for t in [args.kisi_unvan, *args.kisi_esanlam]]
+            if not all(titles) or len(titles) > 4:
+                ap.error("--kisi-unvan bos olamaz; en fazla 3 --kisi-esanlam")
+        settings = json.loads(Path(__file__).with_name("kesif_ayarlari.json").read_text(encoding="utf-8"))
+        default_roles = None
+        if args.kisi_varsayilan_roller:
+            if titles or args.kisi_konum:
+                ap.error("--kisi-varsayilan-roller, --kisi-unvan ve --kisi-konum ile birlikte calistirilmaz")
+            default_roles = [" ".join(str(r).replace('"', "").split())[:40] for r in settings.get("varsayilan_roller", [])]
+            default_roles = [r for r in default_roles if r] or [syn[0] for syn in ROLE_SYNONYMS.values()]
+        geo = None
+        if args.kisi_konum:
+            konumlar = settings.get("konumlar", {})
+            geo = konumlar.get(args.kisi_konum.strip().lower())
+            if geo is None:
+                ap.error(f"--kisi-konum ayarda yok; olanlar: {', '.join(konumlar)}")
+        await session.start()
+        try:
+            report = await inspect_people(session.page, url, keyword, geo, titles, default_roles)
+        finally:
+            await session.stop()
+        OUT_DIR.mkdir(exist_ok=True)
+        out = OUT_DIR / "kisi_arama.json"
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+        for name, pg in report["sayfalar"].items():
+            if name.startswith("9_"):
+                print(f"{name}: {pg}")
+                continue
+            if name.startswith("1_"):
+                print(f"{name}: kimlik={pg['secilen_kimlik']} ({pg['kimlik_kaynagi']}) urn={pg['kimlikler'][:3]}")
+                for link in pg["baglantilar"][:6]:
+                    print(f"   baglanti: {link['href'][:140]} | {link['text']!r} gorunur={link['gorunur']}")
+                continue
+            print(f"{name}: istenen {pg['istenen_filtreler']}")
+            print(f"   acilan  {pg['acilan_filtreler']} yol={pg['acilan_yol']}")
+            if pg["istenen_filtreler"] != pg["acilan_filtreler"]:
+                print("   [!] LinkedIn filtreleri degistirdi")
+            print(f"   anahtar kelime: {pg['anahtar_kelime_uzunlugu']} karakter, korundu={pg['anahtar_kelime_korundu']}")
+            print(f"   sonuc satiri: {pg['filtre_cubugu']['sonuc_satiri']!r}")
+            print("   filtre cubugu: " + " | ".join(i["text"] or i["label"] or "" for i in pg["filtre_cubugu"]["ogeler"][:14]))
+            print(f"   {len(pg['kartlar'])} kart")
+            if any("eslesen_terimler" in c for c in pg["kartlar"]):
+                hits = sum(1 for c in pg["kartlar"] if c.get("eslesen_terimler"))
+                print(f"   kart satirlarinda terim gecen: {hits}/{len(pg['kartlar'])}")
+            for c in pg["kartlar"][:10 if "eslesen_terimler" in (pg["kartlar"] or [{}])[0] else 5]:
+                terms = f" [terim: {', '.join(c['eslesen_terimler']) or '-'}]" if "eslesen_terimler" in c else ""
+                print(f"     {c['no']:>2}. {c['profil']} ({c['profil_kimlik_turu']}){terms} | " + " / ".join(c["satirlar"][:6]))
+                for b in c["dugmeler"][:3]:
+                    print(f"         dugme: {b.get('text')!r} etiket: {b.get('label')!r}")
+        for name, note in report["notlar"].items():
+            print(f"[NOT] {name}: {note}")
+        print(f"\nKaydedildi: {out}")
+        return
     if args.filtre_kutusu is not None:
         phrase = " ".join(args.filtre_kutusu.split())
         if not phrase or len(phrase) > 60:
