@@ -23,8 +23,9 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field
+import random
 
-from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Error as PlaywrightError, Page, Locator
 
 from .browser_tools import DIALOG_SELECTOR, LOG_FILE, _allowed_url, _auth_wall, _goto, _log, _open_dialogs, session
 
@@ -49,6 +50,49 @@ class LinkedInUyari(Exception):
 
 
 # ---------------------------------------------------------------- ortak yardimcilar
+
+async def _move_mouse_naturally(page: Page, target_x: float, target_y: float):
+    """Fareyi hafif kavisli (Bézier) adımlarla hedefe taşır."""
+    start_x = random.uniform(100, 500)
+    start_y = random.uniform(100, 500)
+    
+    ctrl_x = (start_x + target_x) / 2 + random.uniform(-60, 60)
+    ctrl_y = (start_y + target_y) / 2 + random.uniform(-60, 60)
+    
+    steps = random.randint(15, 25)
+    for i in range(1, steps + 1):
+        t = i / steps
+        x = (1 - t)**2 * start_x + 2 * (1 - t) * t * ctrl_x + t**2 * target_x
+        y = (1 - t)**2 * start_y + 2 * (1 - t) * t * ctrl_y + t**2 * target_y
+        
+        await page.mouse.move(x, y)
+        await asyncio.sleep(random.uniform(0.005, 0.015))
+
+async def human_click(page: Page, locator: Locator, timeout: int = 5000):
+    """Verilen Playwright Locator nesnesine insansı hareketle tıklar."""
+    await locator.wait_for(state="visible", timeout=timeout)
+    
+    # Element ekran dışındaysa önce doğal şekilde görüş alanına kaydır
+    await locator.scroll_into_view_if_needed(timeout=timeout)
+    
+    box = await locator.bounding_box()
+    if not box:
+        # Çok nadir durumlarda koordinat alınamazsa standart tıklamaya düş
+        await locator.click(timeout=timeout)
+        return
+
+    # Butonun tam ortası yerine %25 - %75 aralığında rastgele bir nokta seç
+    target_x = box["x"] + box["width"] * random.uniform(0.25, 0.75)
+    target_y = box["y"] + box["height"] * random.uniform(0.25, 0.75)
+
+    await _move_mouse_naturally(page, target_x, target_y)
+    
+    # Tıklamadan önce kısa odaklanma süresi
+    await asyncio.sleep(random.uniform(0.08, 0.20))
+    
+    await page.mouse.down()
+    await asyncio.sleep(random.uniform(0.04, 0.11))
+    await page.mouse.up()
 
 def _name_from_title(title: str) -> str:
     """'(1) Ad Soyad | LinkedIn' -> 'Ad Soyad'"""
@@ -178,6 +222,8 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
     if await top(pending):
         return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} için istek zaten beklemede."))
 
+    await asyncio.sleep(random.uniform(1.2, 2.8))
+
     target, from_menu = await _in_top_card(invite), False
     if target is None:   # bazi profillerde "Bağlantı kur" More menusunun icinde
         if await _open_more(page):
@@ -195,7 +241,8 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result("prova", f"{name} için 'Bağlantı kur' bulundu, tıklanmadı."))
 
     dialogs_before = len(await _dialog_texts())
-    await target.click(timeout=5000)
+    await human_click(page, target, timeout=5000)
+    #await target.click(timeout=5000)
 
     # Pencereyi bulan seciciyle ayni (dialog[open] dahil); ad aria-label'dan ya da yazidan gelebilir
     no_note_rx = re.compile(r"^\s*(Not olmadan gönder(in)?|Send without a note)\s*$")
@@ -217,7 +264,11 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
         dialog_text = " ".join((await _dialog_texts())[0:1])
         if name.split()[0] not in dialog_text:
             raise LinkedInUyari(f"Açılan pencere {name} ile ilgili görünmüyor: {dialog_text[:200]}")
-        await no_note.first.click(timeout=5000)
+
+        await asyncio.sleep(random.uniform(0.6, 1.4))
+        await human_click(page, no_note.first, timeout=5000)
+        
+        #await no_note.first.click(timeout=5000)
         seen = await _wait_for({"beklemede": lambda: top(pending), "pencere": new_dialog})
         if seen == "pencere":
             raise LinkedInUyari(f"Gönderim sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
@@ -285,9 +336,13 @@ async def _open_more(page) -> bool:
         if await _menu_visible(page):
             return True
         if await more.get_attribute("aria-expanded") == "true":   # isaret acik ama menu gorunmuyor: once kapat
-            await more.click(timeout=5000)
-            await page.wait_for_timeout(300)
-        await more.click(timeout=5000)
+            await human_click(page, more, timeout=5000)
+            await asyncio.sleep(random.uniform(0.35, 0.70))
+            #await more.click(timeout=5000)
+            #await page.wait_for_timeout(300)
+
+        await human_click(page, more, timeout=5000)
+        #await more.click(timeout=5000)
         if await _wait_for({"menu": lambda: _menu_visible(page)}, timeout_ms=3000):
             return True
     return False
@@ -329,6 +384,7 @@ async def follow(page, url: str, dry_run: bool = False) -> Result:
         if not await _open_more(page):
             return False
         found = await _visible_in_menu(page, following_rx) is not None
+        await asyncio.sleep(random.uniform(0.4, 0.9))
         await page.keyboard.press("Escape")
         return found
 
@@ -336,6 +392,9 @@ async def follow(page, url: str, dry_run: bool = False) -> Result:
     if await _dialog_texts():
         return _finish(action, url, dry_run, Result(
             "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+
+    await asyncio.sleep(random.uniform(1.2, 2.6))
+    
     if await following_now():
         return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} zaten takip ediliyor."))
 
@@ -345,6 +404,7 @@ async def follow(page, url: str, dry_run: bool = False) -> Result:
             return _finish(action, url, dry_run, Result(
                 "yapilamadi", f"{name}: profil kartında 'Takip Et' yok ve 'More' menüsü açılamadı ({await _more_info(page)})."))
         from_menu = True
+        await asyncio.sleep(random.uniform(0.5, 1.1))
         if await _visible_in_menu(page, following_rx):   # gec acilan menude durum gorunebilir
             await page.keyboard.press("Escape")
             return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} zaten takip ediliyor."))
@@ -360,7 +420,8 @@ async def follow(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result("prova", f"{name} için 'Takip Et' bulundu, tıklanmadı."))
 
     dialogs_before = len(await _dialog_texts())
-    await target.click(timeout=5000)
+    await human_click(page, target, timeout=5000)
+    #await target.click(timeout=5000)
 
     async def new_dialog():
         return len(await _dialog_texts()) > dialogs_before
@@ -472,6 +533,9 @@ async def follow_company(page, url: str, dry_run: bool = False) -> Result:
     if await _dialog_texts():
         return _finish(action, url, dry_run, Result(
             "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+
+    await asyncio.sleep(random.uniform(1.2, 2.5))
+    
     if await top(following):
         return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} sayfası zaten takip ediliyor."))
     target = await _in_top_card(follow_btn)
@@ -482,7 +546,8 @@ async def follow_company(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result("prova", f"{name} için 'Takip Et' bulundu, tıklanmadı."))
 
     dialogs_before = len(await _dialog_texts())
-    await target.click(timeout=5000)
+    await human_click(page, target, timeout=5000)
+    #await target.click(timeout=5000)
 
     async def new_dialog():
         return len(await _dialog_texts()) > dialogs_before
@@ -553,6 +618,8 @@ async def like_post(page, url: str, dry_run: bool = False) -> Result:
     if await _dialog_texts():
         return _finish(action, url, dry_run, Result(
             "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+
+    await asyncio.sleep(random.uniform(1.2, 2.5))
 
     if is_post:
         # Gonderi sayfasinda ilk tepki butonu gonderinin kendisine aittir (yorumlar altta gelir)
