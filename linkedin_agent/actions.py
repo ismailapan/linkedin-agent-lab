@@ -170,23 +170,75 @@ async def _wait_for(checks: dict, timeout_ms: int = WAIT_MS) -> str | None:
     return None
 
 
-def _degree(text: str) -> str | None:
-    m = re.search(r"•\s*(1|2|3)\.?\+?|\b(1st|2nd|3rd)\b", text)
-    return (m.group(1) or m.group(2)[0]) if m else None
+# LinkedIn profilin UST KARTINDA dereceyi yazmaz. Sayfadaki "• 2." yazilari Etkinlik bolumundeki gonderilerin
+# YAZARLARINA aittir (paylasilan gonderide baskasi olabilir). Kesin isaretler: karttaki "Bağlantı kur" / "Beklemede"
+# ve "..." menusundeki "Bağlantıyı kaldır". Bu oge yalnizca ARANIR, asla tiklanmaz.
+REMOVE_RX = re.compile(r"^\s*(Bağlantıyı kaldır|Remove connection|Remove your connection\b.*)\s*$")
+NOT_FIRST = "2/3"     # bagli degil; 2. mi 3. mu profilden kesin okunamiyor
+
+
+def _invite_rx(name: str):
+    n = re.escape(name)
+    return re.compile(rf"^({n} adlı kullanıcıyı bağlantı kurmak için davet et|Invite {n} to connect)$")
+
+
+def _pending_rx(name: str):
+    n = re.escape(name)
+    return re.compile(rf"^(Beklemede, {n} adlı|Pending, .*{n})")
+
+
+def _own_post_degree(text: str, name: str) -> str | None:
+    """Kisinin KENDI adinin hemen yaninda yazan derece ("Ad Soyad • 1."); baskasinin derecesi sayilmaz."""
+    m = re.search(rf"(?<!\w){re.escape(name)}\s*[•·]\s*([123])(?:\.|st|nd|rd)", text)
+    return m.group(1) if m else None
+
+
+async def _degree(page, name: str) -> tuple[str | None, str]:
+    """Doner: (derece, nereden okundu). Derece: "1" | "2" | "3" | "2/3" (bagli degil) | None (okunamadi).
+    Gerekirse profil kartindaki "..." menusunu acip kapatir; menudeki hicbir ogeye tiklamaz."""
+    main = page.locator("main")
+    not_connected = main.get_by_label(_invite_rx(name)).or_(main.get_by_label(_pending_rx(name)))
+
+    async def card_says_no():
+        return await _in_top_card(not_connected) is not None
+
+    async def has_more():
+        return await _more_button(page) is not None
+
+    await _wait_for({"hazir": card_says_no, "menu": has_more})
+    text = " ".join((await main.first.inner_text()).split()) if await main.count() else ""
+    own = _own_post_degree(text, name)
+    other = own if own in ("2", "3") else NOT_FIRST
+    if await card_says_no():
+        return other, "profil kartı"
+    if await _open_more(page):
+        connected = await _visible_in_menu(page, REMOVE_RX) is not None
+        invitable = (await _visible_in_menu(page, _invite_rx(name)) or await _visible_in_menu(page, _pending_rx(name))) is not None
+        await page.keyboard.press("Escape")
+
+        async def closed():
+            return not await _menu_visible(page)
+        await _wait_for({"kapandi": closed}, timeout_ms=2000)
+        if connected != invitable:
+            return ("1" if connected else other), "profil menüsü"
+    return own, "kendi gönderisi" if own else "okunamadı"
 
 
 # ---------------------------------------------------------------- islemler
 
 async def view_profile(page, url: str) -> Result:
-    """Profili acar ve okur. Metin agent'a verilmek icin data['text'] icinde doner (loga yazilmaz)."""
+    """Profili acar ve okur. Metin agent'a verilmek icin data['text'] icinde doner (loga yazilmaz).
+    Dereceyi kesinlestirmek icin "..." menusunu acip kapatabilir; baska hicbir seye tiklamaz."""
     try:
         name = await _open_profile(page, url)
     except (RuntimeError, ValueError) as e:
         return _finish("view_profile", url, False, Result("yapilamadi", str(e)))
     main = page.locator("main").first
     text = " ".join((await main.inner_text()).split()) if await main.count() else ""
-    data = {"name": name, "degree": _degree(text[:1500]), "text": text[:4000]}
-    return _finish("view_profile", url, False, Result("yapildi", f"{name} profili okundu (derece: {data['degree']})", data))
+    degree, source = await _degree(page, name)
+    data = {"name": name, "degree": degree, "text": text[:4000]}
+    return _finish("view_profile", url, False, Result(
+        "yapildi", f"{name} profili okundu (derece: {degree or 'okunamadı'}, kaynak: {source})", data))
 
 
 async def send_connection(page, url: str, dry_run: bool = False) -> Result:
@@ -199,11 +251,10 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
     except (RuntimeError, ValueError) as e:
         return _finish(action, url, dry_run, Result("yapilamadi", str(e)))
 
-    n = re.escape(name)
     main = page.locator("main")
-    invite_rx = re.compile(rf"^({n} adlı kullanıcıyı bağlantı kurmak için davet et|Invite {n} to connect)$")
+    invite_rx = _invite_rx(name)
     invite = main.get_by_label(invite_rx)
-    pending = main.get_by_label(re.compile(rf"^(Beklemede, {n} adlı|Pending, .*{n})"))
+    pending = main.get_by_label(_pending_rx(name))
     message = main.get_by_role("link", name=re.compile(r"^(Message|Mesaj)")).or_(
         main.get_by_role("button", name=re.compile(r"^(Message|Mesaj)")))
 
@@ -216,9 +267,6 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result(
             "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
 
-    top_text = " ".join((await main.first.inner_text()).split())[:1500] if await main.count() else ""
-    if _degree(top_text) == "1":
-        return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} zaten 1. derece bağlantın."))
     if await top(pending):
         return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} için istek zaten beklemede."))
 
@@ -230,6 +278,12 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
             from_menu = True
             # Menude SADECE etiketi bu kisiye davet olan oge aranir; "Bağlantıyı kaldır" vb. asla secilmez
             target = await _visible_in_menu(page, invite_rx)
+            if target is None and await _visible_in_menu(page, REMOVE_RX):
+                await page.keyboard.press("Escape")
+                return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} zaten 1. derece bağlantın."))
+            if target is None and await _visible_in_menu(page, _pending_rx(name)):
+                await page.keyboard.press("Escape")
+                return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} için istek zaten beklemede."))
     if target is None:
         if from_menu:
             await page.keyboard.press("Escape")
@@ -742,9 +796,13 @@ async def send_message(page, url: str, text: str = "", dry_run: bool = False) ->
     if await _dialog_texts():
         return _finish(action, url, dry_run, Result(
             "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
-    top_text = " ".join((await main.first.inner_text()).split())[:1500] if await main.count() else ""
-    if _degree(top_text) != "1":
-        return _finish(action, url, dry_run, Result("yapilamadi", f"{name} 1. derece bağlantın değil; mesaj gönderilmedi."))
+    degree, source = await _degree(page, name)
+    if degree is None:
+        return _finish(action, url, dry_run, Result(
+            "yapilamadi", f"{name}: bağlantı derecesi okunamadı; mesaj gönderilmedi ({await _more_info(page)})."))
+    if degree != "1":
+        return _finish(action, url, dry_run, Result(
+            "yapilamadi", f"{name} 1. derece bağlantın değil (okunan: {degree}, kaynak: {source}); mesaj gönderilmedi."))
     target = await _in_top_card(opener)
     if target is None:
         return _finish(action, url, dry_run, Result("yapilamadi", f"{name} için mesaj butonu bulunamadı."))

@@ -100,7 +100,8 @@ def check_plan(plan: Plan, degree: str | None, dry_run: bool) -> Checked:
         if action == "message":
             text = (plan.mesaj or "").strip()
             if degree != "1":
-                out.dropped.append("Mesaj: 1. derece bağlantın değil; bağlantı kabul edilmeden mesaj gönderilemez.")
+                out.dropped.append("Mesaj: 1. derece bağlantın değil; bağlantı kabul edilmeden mesaj gönderilemez." if degree
+                                   else "Mesaj: bağlantı derecesi profilden okunamadı; mesaj gönderilmez.")
                 continue
             if not text:
                 out.dropped.append("Mesaj: taslak üretilemedi.")
