@@ -18,10 +18,11 @@ from pydantic import BaseModel, Field
 from .actions import LinkedInUyari, _wait_for
 from .browser_tools import LOG_FILE, _auth_wall, _goto, _log, session
 from .discovery import FilterChanged, _fold, norm_name, save_settings
+from .limits import MAX_PER_COMMAND
 
 PEOPLE_SEARCH = "https://www.linkedin.com/search/results/people/"
 PEOPLE_KEYS = ("keywords", "currentCompany", "geoUrn")
-MAX_PEOPLE = 5            # komut basina en fazla kisi (Q4/Q47)
+MAX_PEOPLE = MAX_PER_COMMAND            # komut basina en fazla kisi (config/limitler.json)
 MAX_TERMS, MAX_QUERY = 6, 100   # Q54: bu sinirda calistigi goruldu; 13 terim / 218 karakter bos dondu
 SEARCH_WAIT_MS = 8000
 MAX_CARDS = 10

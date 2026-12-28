@@ -20,11 +20,12 @@ from pydantic import BaseModel, Field, create_model
 
 from .actions import LinkedInUyari, _wait_for, company_root
 from .browser_tools import _auth_wall, _goto, _log, session
+from .limits import MAX_PER_COMMAND
 from .planner import COMPANY_LABELS, Checked
 
 MAX_CARDS = 10           # ilk sayfa
 SEARCH_WAIT_MS = 8000
-MAX_COMPANIES = 5        # komut basina en fazla sirket (Q4/Q10)
+MAX_COMPANIES = MAX_PER_COMMAND        # komut basina en fazla sirket (config/limitler.json)
 SETTINGS_FILE = Path(__file__).resolve().parent.parent / "config" / "kesif_ayarlari.json"
 SEARCH_BASE = "https://www.linkedin.com/search/results/companies/"
 FILTER_KEYS = ("keywords", "companyHqGeo", "industryCompanyVertical", "companySize")
@@ -487,7 +488,7 @@ class Hedef(BaseModel):
     sirket_adi: str | None = Field(default=None, description="adi_verilen_sirket, sirketten_kisi ve adi_verilen_kisi "
                                                              "icin: sirketin yalin adi")
     kisi_adlari: list[str] = Field(default_factory=list, description="adi_verilen_kisi: kisilerin adi ve soyadi, "
-                                   "Turkce eksiz, en fazla 5; diger turlerde bos")
+                                   "Turkce eksiz, komutta gecenlerin hepsi; diger turlerde bos")
     rol: str | None = Field(default=None, description="Kisi turlerinde komutta istenen rol/unvan, yalin (CEO, CTO, "
                                                       "Data Scientist); komutta rol yoksa null")
     rol_anahtari: str | None = Field(default=None, description="Rol asagidaki 'roller' listesindeki bir anahtara "

@@ -1,0 +1,9 @@
+{
+  "_aciklama": "Islem sinirlari. 'gunluk': bir gunde gercekten yapilan ('yapildi') islem sayisi; sinir dolunca o islem yapilmaz. Kisi takibi ve begenide gunluk sinir yok. 'komut_basina': tek komutta en fazla kisi ya da sirket (1-10; aramada yalnizca ilk sayfadaki en fazla 10 sonuc okunur). Degisiklik bir sonraki komutta gecerli olur.",
+  "gunluk": {
+    "baglanti_istegi": 15,
+    "mesaj": 15,
+    "sirket_takibi": 20
+  },
+  "komut_basina": 10
+}

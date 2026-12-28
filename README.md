@@ -7,7 +7,7 @@
 | `agent.py` | Giriş noktası: `python agent.py "..."` |
 | `linkedin_agent/` | Çekirdek modüller: planlama, keşif, sabit işlemler, tarayıcı |
 | `tools/` | Yardımcı betikler: oturum kaydetme, sayfa denetimi, araç testi |
-| `config/` | `kesif_ayarlari.json` |
+| `config/` | `kesif_ayarlari.json` (keşif filtreleri), `limitler.json` (günlük ve komut başına sınırlar) |
 | `docs/` | Araştırma raporu ve notları |
 
 Komutlar proje klasöründen çalıştırılır (`.env`, `linkedin_state.json` ve `logs/` buradadır):

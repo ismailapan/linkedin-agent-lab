@@ -2,8 +2,9 @@
 
 Her fonksiyon tek bir islemi yapar, sonucunu DOGRULAR ve bir Result dondurur:
   yapildi | zaten_yapilmis | yapilamadi | prova | insan_gerekli (karar sende)
-LinkedIn bir giris/dogrulama sayfasi ya da beklenmeyen bir pencere gosterirse
-LinkedInUyari firlatilir: calistirma durur, uyari asilmaya calisilmaz.
+LinkedIn bir giris/dogrulama sayfasi ya da beklenmeyen bir pencere gosterirse, ya da yapilan tiklamanin
+sonucu gorulmezse LinkedInUyari firlatilir: komutun kalani calismaz, uyari asilmaya calisilmaz.
+Tiklamadan sonra cikan kisa bildirimler (toast) okunur ve kayda yazilir.
 
 Kullanim (dogrudan komut, ek onay sorulmaz):
   python -m linkedin_agent.actions view    https://www.linkedin.com/in/<kisi>
@@ -28,9 +29,8 @@ import random
 from playwright.async_api import Error as PlaywrightError, Page, Locator
 
 from .browser_tools import DIALOG_SELECTOR, LOG_FILE, _allowed_url, _auth_wall, _goto, _log, _open_dialogs, session
+from .limits import DAILY_LIMITS
 
-DAILY_LIMITS = {"send_connection": 5, "send_message": 5,    # test asamasi icin dusuk tutuldu
-                "follow_company": 10}
 WAIT_MS = 10000                                            # bir sonucun gorunmesi icin en fazla bekleme
 # Sayfanin altindaki kucuk "Mesajlasma" kutusu LinkedIn'in sayfa kodunun yuklendigini gosterir. Kod yuklenmeden
 # yapilan tiklamalar bos gidebilir (More menusu acilmaz) ya da baska sayfaya gider (Message -> /messaging/compose/).
@@ -47,7 +47,7 @@ class Result:
 
 
 class LinkedInUyari(Exception):
-    """LinkedIn giris, dogrulama ya da beklenmeyen bir uyari gosterdi; her sey durmali."""
+    """LinkedIn giris, dogrulama ya da beklenmeyen bir uyari gosterdi, ya da tiklamanin sonucu gorulmedi; her sey durmali."""
 
 
 # ---------------------------------------------------------------- ortak yardimcilar
@@ -146,6 +146,68 @@ async def _dialog_texts() -> list[str]:
         except PlaywrightError:
             pass
     return texts
+
+
+async def _stop_if_dialog():
+    """Islemden once sayfada beklenmeyen bir pencere aciksa komutu durdurur (sohbet pencereleri sayilmaz)."""
+    texts = await _dialog_texts()
+    if texts:
+        raise LinkedInUyari(f"Sayfada beklenmeyen bir pencere acik: {texts[0][:150]}. Islem yapilmadi.")
+
+
+# Kisa sure gorunup kaybolan bildirimler (toast). LinkedIn'in bildirim alani (artdeco-toasts) ana sayfada degil,
+# /preload/ cercevesinde olabiliyor (inspect_output'ta goruldu); bu yuzden tum LinkedIn cercevelerine bakilir.
+NOTICE_SELECTOR = '.artdeco-toast-item:visible, [role="alert"]:visible, [role="status"]:visible'
+FRAME_SELECTOR = NOTICE_SELECTOR + ', .artdeco-modal:visible'    # _dialog_texts yalniz ana sayfaya bakar
+LIMIT_RX = re.compile(r"sınır|limit|kısıt|restrict|çok fazla|too many", re.I)
+
+
+class _Notices:
+    """Tiklamadan SONRA cikan bildirimleri toplar. poll, _wait_for'a kontrol olarak verilir: her turda okur,
+    hep False doner (bildirim tek basina sonuc sayilmaz)."""
+
+    def __init__(self, page):
+        self.page, self.before, self.seen = page, set(), []
+
+    async def _read(self) -> list[str]:
+        out = []
+        for frame in self.page.frames:
+            is_main = frame == self.page.main_frame
+            if not is_main and not _allowed_url(frame.url):
+                continue
+            loc = frame.locator(NOTICE_SELECTOR if is_main else FRAME_SELECTOR)
+            try:
+                texts = await asyncio.wait_for(loc.all_inner_texts(), timeout=1)
+            except (PlaywrightError, asyncio.TimeoutError):
+                continue
+            out += [t for t in (" ".join(x.split())[:200] for x in texts) if t]
+        return out
+
+    async def start(self):
+        self.before = set(await self._read())
+        return self
+
+    async def poll(self) -> bool:
+        self.seen += [t for t in dict.fromkeys(await self._read()) if t not in self.before and t not in self.seen]
+        return False
+
+    async def limit_note(self) -> str:
+        """Islem basarili olsa bile gosterilen sinir/kisitlama bildirimi (sonuc satirina eklenir)."""
+        await self.poll()
+        hits = [t for t in self.seen if LIMIT_RX.search(t)]
+        return f" LinkedIn bildirimi: {' | '.join(hits)}" if hits else ""
+
+
+async def _stop_unverified(page, what: str, notices: _Notices):
+    """Tiklandi ama sonuc gorulmedi: gorunen her isareti (giris sayfasi, pencere, bildirim) yazip komutu durdurur."""
+    await notices.poll()
+    if _auth_wall(page.url):
+        what += f" LinkedIn giris/dogrulama sayfasi acildi ({page.url.split('?')[0]})."
+    texts = await _dialog_texts()
+    if texts:
+        what += f" Açık pencere: {texts[0]}"
+    what += f" LinkedIn bildirimi: {' | '.join(notices.seen)}" if notices.seen else " Bildirim görülmedi."
+    raise LinkedInUyari(what)
 
 
 async def _in_top_card(locator):
@@ -264,9 +326,7 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
 
     # Sayfa hazir olana kadar bekle: davet, beklemede ya da (bagliysa) mesaj butonu gorunmeli
     await _wait_for({"hazir": lambda: top(invite.or_(pending).or_(message))})
-    if await _dialog_texts():
-        return _finish(action, url, dry_run, Result(
-            "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+    await _stop_if_dialog()
 
     if await top(pending):
         return _finish(action, url, dry_run, Result("zaten_yapilmis", f"{name} için istek zaten beklemede."))
@@ -296,6 +356,7 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result("prova", f"{name} için 'Bağlantı kur' bulundu, tıklanmadı."))
 
     dialogs_before = len(await _dialog_texts())
+    notices = await _Notices(page).start()
     await human_click(page, target, timeout=5000)
     #await target.click(timeout=5000)
 
@@ -313,9 +374,10 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
     async def settle(checks: dict) -> str | None:
         """Sonucu bekler. Pencere once bos kabuk ("0 bildirim") olarak acilip icerigi sonradan gelebiliyor ya da
         gonderimden sonra gec kapanabiliyor; bu yuzden pencere gorulunce asil sonuc icin DIALOG_MS daha beklenir."""
-        seen = await _wait_for({**checks, "pencere": new_dialog})
+        seen = await _wait_for({"bildirim": notices.poll, **checks, "pencere": new_dialog})
         if seen == "pencere":
-            seen = await _wait_for(checks, timeout_ms=DIALOG_MS) or ("pencere" if await new_dialog() else None)
+            seen = (await _wait_for({"bildirim": notices.poll, **checks}, timeout_ms=DIALOG_MS)
+                    or ("pencere" if await new_dialog() else None))
         return seen
 
     seen = await settle({"beklemede": lambda: top(pending), "notsuz": no_note_visible})
@@ -334,9 +396,9 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
         if seen == "pencere":
             raise LinkedInUyari(f"Gönderim sonrası beklenmeyen pencere: {(await _dialog_texts() or ['?'])[0]}")
     if seen == "beklemede":
-        return _finish(action, url, dry_run, Result("yapildi", f"{name} için bağlantı isteği gönderildi (Beklemede)."))
-    return _finish(action, url, dry_run, Result(
-        "yapilamadi", f"{name}: tıklandı ama 'Beklemede' görülmedi. Tekrar deneme; profile elle bak."))
+        return _finish(action, url, dry_run, Result(
+            "yapildi", f"{name} için bağlantı isteği gönderildi (Beklemede).{await notices.limit_note()}"))
+    await _stop_unverified(page, f"{name}: tıklandı ama 'Beklemede' görülmedi. Tekrar deneme; profile elle bak.", notices)
 
 
 # Profil kartindaki uc nokta (...) butonunun etiketi. LinkedIn arayuz dilini degistirebiliyor; bilinen karsiliklar:
@@ -450,9 +512,7 @@ async def follow(page, url: str, dry_run: bool = False) -> Result:
         return found
 
     await _wait_for({"hazir": lambda: top(ready)})
-    if await _dialog_texts():
-        return _finish(action, url, dry_run, Result(
-            "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+    await _stop_if_dialog()
 
     await asyncio.sleep(random.uniform(1.2, 2.6))
     
@@ -481,19 +541,19 @@ async def follow(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result("prova", f"{name} için 'Takip Et' bulundu, tıklanmadı."))
 
     dialogs_before = len(await _dialog_texts())
+    notices = await _Notices(page).start()
     await human_click(page, target, timeout=5000)
     #await target.click(timeout=5000)
 
     async def new_dialog():
         return len(await _dialog_texts()) > dialogs_before
 
-    seen = await _wait_for({"takip": lambda: top(following), "pencere": new_dialog}, timeout_ms=5000)
+    seen = await _wait_for({"bildirim": notices.poll, "takip": lambda: top(following), "pencere": new_dialog}, timeout_ms=5000)
     if seen == "pencere":
         raise LinkedInUyari(f"Takip Et sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
     if seen == "takip" or await following_now():   # menuden yapildiysa durum menude gorunur
-        return _finish(action, url, dry_run, Result("yapildi", f"{name} takip edildi (Takip ediliyor)."))
-    return _finish(action, url, dry_run, Result(
-        "yapilamadi", f"{name}: tıklandı ama 'Takip ediliyor' görülmedi. Tekrar deneme; profile elle bak."))
+        return _finish(action, url, dry_run, Result("yapildi", f"{name} takip edildi (Takip ediliyor).{await notices.limit_note()}"))
+    await _stop_unverified(page, f"{name}: tıklandı ama 'Takip ediliyor' görülmedi. Tekrar deneme; profile elle bak.", notices)
 
 
 # ---------------------------------------------------------------- sirket sayfasi
@@ -591,9 +651,7 @@ async def follow_company(page, url: str, dry_run: bool = False) -> Result:
         return await _in_top_card(loc) is not None
 
     await _wait_for({"hazir": lambda: top(follow_btn.or_(following))})
-    if await _dialog_texts():
-        return _finish(action, url, dry_run, Result(
-            "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+    await _stop_if_dialog()
 
     await asyncio.sleep(random.uniform(1.2, 2.5))
     
@@ -607,19 +665,20 @@ async def follow_company(page, url: str, dry_run: bool = False) -> Result:
         return _finish(action, url, dry_run, Result("prova", f"{name} için 'Takip Et' bulundu, tıklanmadı."))
 
     dialogs_before = len(await _dialog_texts())
+    notices = await _Notices(page).start()
     await human_click(page, target, timeout=5000)
     #await target.click(timeout=5000)
 
     async def new_dialog():
         return len(await _dialog_texts()) > dialogs_before
 
-    seen = await _wait_for({"takip": lambda: top(following), "pencere": new_dialog}, timeout_ms=5000)
+    seen = await _wait_for({"bildirim": notices.poll, "takip": lambda: top(following), "pencere": new_dialog}, timeout_ms=5000)
     if seen == "pencere":
         raise LinkedInUyari(f"Sirket takibi sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
     if seen == "takip":
-        return _finish(action, url, dry_run, Result("yapildi", f"{name} sayfası takip edildi (Takip ediliyor)."))
-    return _finish(action, url, dry_run, Result(
-        "yapilamadi", f"{name}: tıklandı ama 'Takip ediliyor' görülmedi. Tekrar deneme; sayfaya elle bak."))
+        return _finish(action, url, dry_run, Result(
+            "yapildi", f"{name} sayfası takip edildi (Takip ediliyor).{await notices.limit_note()}"))
+    await _stop_unverified(page, f"{name}: tıklandı ama 'Takip ediliyor' görülmedi. Tekrar deneme; sayfaya elle bak.", notices)
 
 
 REACTION_RX = re.compile(r"^(Tepki düğmesi durumu:|Reaction button state:)")
@@ -683,9 +742,7 @@ async def like_post(page, url: str, dry_run: bool = False, expected_name: str | 
 
     main = page.locator("main")
     await _wait_for({"hazir": lambda: _in_top_card(main.get_by_label(REACTION_RX))}, timeout_ms=WAIT_MS)
-    if await _dialog_texts():
-        return _finish(action, url, dry_run, Result(
-            "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+    await _stop_if_dialog()
 
     await asyncio.sleep(random.uniform(1.2, 2.5))
 
@@ -714,6 +771,7 @@ async def like_post(page, url: str, dry_run: bool = False, expected_name: str | 
         return _finish(action, url, dry_run, Result("prova", f"{where}: beğen butonu bulundu, tıklanmadı."))
 
     dialogs_before = len(await _dialog_texts())
+    notices = await _Notices(page).start()
     await btn.click(timeout=5000)
 
     async def liked():
@@ -722,13 +780,12 @@ async def like_post(page, url: str, dry_run: bool = False, expected_name: str | 
     async def new_dialog():
         return len(await _dialog_texts()) > dialogs_before
 
-    seen = await _wait_for({"begenildi": liked, "pencere": new_dialog}, timeout_ms=5000)
+    seen = await _wait_for({"bildirim": notices.poll, "begenildi": liked, "pencere": new_dialog}, timeout_ms=5000)
     if seen == "pencere":
         raise LinkedInUyari(f"Beğen sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
     if seen == "begenildi":
-        return _finish(action, url, dry_run, Result("yapildi", f"{where} beğenildi."))
-    return _finish(action, url, dry_run, Result(
-        "yapilamadi", f"{where}: tıklandı ama tepki durumu değişmedi. Tekrar deneme; gönderiye elle bak."))
+        return _finish(action, url, dry_run, Result("yapildi", f"{where} beğenildi.{await notices.limit_note()}"))
+    await _stop_unverified(page, f"{where}: tıklandı ama tepki durumu değişmedi. Tekrar deneme; gönderiye elle bak.", notices)
 
 
 
@@ -810,9 +867,7 @@ async def send_message(page, url: str, text: str = "", dry_run: bool = False) ->
     main = page.locator("main")
     opener = main.get_by_role("link", name=MSG_OPEN_RX).or_(main.get_by_role("button", name=MSG_OPEN_RX))
     await _wait_for({"hazir": lambda: _in_top_card(opener)})
-    if await _dialog_texts():
-        return _finish(action, url, dry_run, Result(
-            "yapilamadi", f"Sayfada beklenmeyen bir pencere acik: {(await _dialog_texts())[0][:150]}. Islem yapilmadi."))
+    await _stop_if_dialog()
     degree, source = await _degree(page, name)
     if degree is None:
         return _finish(action, url, dry_run, Result(
@@ -829,6 +884,7 @@ async def send_message(page, url: str, text: str = "", dry_run: bool = False) ->
         return _finish(action, url, dry_run, Result(
             "yapilamadi", f"{name}: sayfadaki mesajlaşma kutusu yüklenmedi; yan pencere açılamayacağı için tıklanmadı."))
 
+    notices = await _Notices(page).start()
     await target.click(timeout=5000)   # yalnizca pencereyi acar
     found = {}
 
@@ -842,13 +898,13 @@ async def send_message(page, url: str, text: str = "", dry_run: bool = False) ->
     async def left_page():
         return "/messaging/" in page.url
 
-    seen = await _wait_for({"pencere": bubble_ready, "sayfa": left_page})
+    seen = await _wait_for({"bildirim": notices.poll, "pencere": bubble_ready, "sayfa": left_page})
     if seen == "sayfa":
         return _finish(action, url, dry_run, Result(
             "yapilamadi", f"{name}: yan pencere yerine tam mesajlaşma sayfası açıldı ({page.url.split('?')[0]}); hiçbir şey yazılmadı."))
     if not seen:
-        return _finish(action, url, dry_run, Result(
-            "yapilamadi", f"{name} için mesaj penceresi açılmadı ya da tanınamadı ({await _bubble_info(page)})."))
+        await _stop_unverified(
+            page, f"{name} için mesaj penceresi açılmadı ya da tanınamadı ({await _bubble_info(page)}).", notices)
     bubble = found["b"]
     textbox = bubble.get_by_role("textbox")
     send_btn = bubble.get_by_role("button", name=re.compile(r"^(Gönder|Send)$"))
@@ -876,6 +932,7 @@ async def send_message(page, url: str, text: str = "", dry_run: bool = False) ->
         return _finish(action, url, dry_run, Result("insan_gerekli", f"{name} tam bu sırada yazdı; mesaj gönderilmedi, metin silindi."))
 
     dialogs_before = len(await _dialog_texts())
+    notices = await _Notices(page).start()
     await send_btn.click(timeout=5000)
     snippet = " ".join(text.split())[:40]
 
@@ -886,13 +943,14 @@ async def send_message(page, url: str, text: str = "", dry_run: bool = False) ->
     async def new_dialog():
         return len(await _dialog_texts()) > dialogs_before
 
-    seen = await _wait_for({"gitti": delivered, "pencere": new_dialog})
+    seen = await _wait_for({"bildirim": notices.poll, "gitti": delivered, "pencere": new_dialog})
     if seen == "pencere":
         raise LinkedInUyari(f"Mesaj gönderimi sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
     if seen == "gitti":
-        return _finish(action, url, dry_run, Result("yapildi", f"{name} kişisine mesaj gönderildi ({len(text)} karakter)."))
-    return _finish(action, url, dry_run, Result(
-        "yapilamadi", f"{name}: Gönder'e basıldı ama mesaj konuşmada görülmedi. Tekrar gönderme; konuşmaya elle bak."))
+        return _finish(action, url, dry_run, Result(
+            "yapildi", f"{name} kişisine mesaj gönderildi ({len(text)} karakter).{await notices.limit_note()}"))
+    await _stop_unverified(
+        page, f"{name}: Gönder'e basıldı ama mesaj konuşmada görülmedi. Tekrar gönderme; konuşmaya elle bak.", notices)
 
 
 async def _history_loaded(bubble) -> bool:

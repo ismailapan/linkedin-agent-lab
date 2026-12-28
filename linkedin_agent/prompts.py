@@ -96,7 +96,7 @@ Desteklenen hedef turleri:
   Ornek: "Istanbul'daki 2 buyuk teknoloji sirketinden ikiser kisiyle baglanti kur".
 - olcute_gore_kisi: sirket belirtmeden bir rol/unvandaki kisileri bulma.
   Ornek: "Ankara'daki 3 Data Scientist ile baglanti kur".
-- adi_verilen_kisi: kullanici ADI VE SOYADIYLA belirttigi kisi(ler)le islem istiyor (en fazla 5 kisi).
+- adi_verilen_kisi: kullanici ADI VE SOYADIYLA belirttigi kisi(ler)le islem istiyor.
   Ornekler: "Netcad'den Ahmet Yilmaz'a baglanti kur", "Istanbul'daki Ayse Kaya'yi takip et",
   "CTO Mehmet Demir'e baglanti kur", "Ahmet Yilmaz'a baglanti kur" (ipucu yok; yine bu tur).
   Komuttaki sirket -> sirket_adi, sehir -> konum, unvan -> rol. Farkli kisiler icin FARKLI sirket ya da

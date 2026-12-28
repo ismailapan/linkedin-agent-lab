@@ -151,8 +151,9 @@ def format_plan(name: str, degree: str | None, understood: str, checked: Checked
 
 async def execute(page, profile_url: str, post_url: str | None, checked: Checked, dry_run: bool,
                   kind: str = "profile") -> list[tuple[str, Result]]:
-    """Onaylanan plani sirayla calistirir. LinkedIn uyarisi gelirse HER SEY durur (kalanlar calismaz).
-    Bir adim 'yapilamadi' ya da 'insan_gerekli' donerse sonraki bagimsiz adimlara gecilir; tekrar denenmez.
+    """Onaylanan plani sirayla calistirir. LinkedIn uyarisi gelirse ya da bir tiklamanin sonucu
+    gorulmezse HER SEY durur (kalanlar calismaz). Bir adim tiklamadan once 'yapilamadi' ya da 'insan_gerekli'
+    donerse sonraki bagimsiz adimlara gecilir; tekrar denenmez.
     kind == "company" ise profile_url sirket adresidir ve tek adim takip etmektir."""
     results = []
     for step in checked.steps:
