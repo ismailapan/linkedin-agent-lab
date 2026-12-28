@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from .actions import LinkedInUyari, _wait_for
 from .browser_tools import LOG_FILE, _auth_wall, _goto, _log, session
-from .discovery import FilterChanged, _fold, norm_name, save_settings
+from .discovery import FilterChanged, _fold, name_key, norm_name, save_settings
 from .limits import MAX_PER_COMMAND
 
 PEOPLE_SEARCH = "https://www.linkedin.com/search/results/people/"
@@ -312,13 +312,13 @@ def term_in(text: str, terms: list[str]) -> bool:
 
 
 def same_company(a: str, b: str) -> bool:
-    """Q42 karsilastirmasi KELIME duzeyinde: kisa adin kelimeleri uzun adin basiysa ayni sirket.
-    "Netcad" = "Netcad Yazılım A.Ş.", "ASELSAN A.Ş." = "Aselsan"; ama "Aselsan" != "Aselsannet", "Aselsan" != "Arke Telekom"."""
-    ta, tb = norm_name(a).split(), norm_name(b).split()
-    if not ta or not tb:
+    """Q42 karsilastirmasi: kisa ad, uzun adin basindaki TAM kelimelere esitse ayni sirket; bosluk farki sayilmaz.
+    "Netcad" = "Netcad Yazılım A.Ş.", "Türk Traktör" = "TürkTraktör"; ama "Aselsan" != "Aselsannet"."""
+    short, long_ = sorted((a, b), key=lambda n: len(name_key(n)))
+    key, words = name_key(short), norm_name(long_).split()
+    if not key:
         return True          # okunamayan ad: eleme yok, LinkedIn sirket filtresine guvenilir
-    short, long_ = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
-    return long_[:len(short)] == short
+    return any("".join(words[:k]) == key for k in range(1, len(words) + 1))
 
 
 def code_exclusions(cards: list[PersonCard], company_name: str | None, terms: list[str],

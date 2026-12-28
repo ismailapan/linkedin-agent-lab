@@ -107,8 +107,8 @@ Bunun disindaki her sey (gonderi arama, yorum vb.) icin tur = "diger" ver ve
 "notlar" alanina ne istendigini kisaca yaz. Sirketin kendisini takip etmek ile calisanlarini takip etmek
 farklidir: "X sirketini takip et" -> adi_verilen_sirket; "X'in CEO'sunu takip et" -> sirketten_kisi.
 Komut HEM sirket sayfasini takip etmeyi HEM calisanlarla islemi istiyorsa ("X'i takip et ve CEO'suna baglanti
-gonder"): tur = adi_verilen_sirket, islemler'e follow ve calisan islemini yaz, notlara "calisanlarla islem
-icin ayri komut ver" ekle. Kisi turlerinde follow her zaman KISIYI takip etmektir.
+gonder"): tur = adi_verilen_sirket, karma_komut = true, islemler'e follow ve calisan islemini yaz; kod kullaniciya
+ayri komut vermesini soyler. Kisi turlerinde follow her zaman KISIYI takip etmektir.
 
 Alanlar:
 - sirket_adi (adi_verilen_sirket, sirketten_kisi, adi_verilen_kisi): sirketin yalin adi; Turkce ekleri at ("ravelosu" -> "Ravelos",
@@ -135,6 +135,9 @@ Alanlar:
   (LinkedIn unvanlarinda gectigi bicimde, "Data Scientist" -> "Veri Bilimci"); aksi halde bos liste.
 - kisi_sayisi: sirketli kisi turlerinde SIRKET BASINA kisi sayisi ("ikiser" -> 2, "birer" -> 1);
   olcute_gore_kisi'de toplam kisi sayisi. Komutta yoksa null.
+- cogul_kisi (sirketten_kisi): sayi verilmeden birden fazla kisi isteniyorsa true ("satis unvanli kisiler",
+  "yoneticileriyle", "IK calisanlarini"); tek kisi ("CTO'suyla", "bir yoneticiyle", "birisi") ya da sayi varsa false.
+- karma_komut: komut HEM sirket sayfasini takip etmeyi HEM o sirketin calisanlariyla islemi istiyorsa true.
 - sayi: olcute_gore_sirketten_kisi'de SIRKET sayisi ("2 sirketten" -> 2).
 - islemler: komutta ACIKCA istenen islemler (follow, like, connect, message). Sirketlerde sadece takip
   yapilabilir; kisi turlerinde follow kisiyi takip etmek, connect baglanti istegi, message mesaj, like bulunan

@@ -421,10 +421,16 @@ def norm_name(name: str) -> str:
     return " ".join(s.split())
 
 
+def name_key(name: str) -> str:
+    """norm_name'in bosluksuz hali: "Türk Traktör" = "TürkTraktör"."""
+    return norm_name(name).replace(" ", "")
+
+
 def match_by_name(name: str, cards: list[CompanyCard]) -> list[CompanyCard]:
-    """Adi birebir (normalize edilmis hali) ayni olan kartlar."""
-    want = norm_name(name)
-    return [c for c in cards if want and norm_name(c.name) == want]
+    """Adi birebir (normalize edilmis hali) ayni olan kartlar. Bosluk farki da yok sayilir: ayri ve bitisik yazilan
+    iki sayfa varsa ikisi de doner, boylece secimi kod degil kullanici yapar (decide)."""
+    want = name_key(name)
+    return [c for c in cards if want and name_key(c.name) == want]
 
 
 def cards_for_model(cards: list[CompanyCard], exact: list[CompanyCard] = ()) -> str:
@@ -497,6 +503,10 @@ class Hedef(BaseModel):
                                          "esanlamlisi ya da cevirisi (unvan olarak); aksi halde bos")
     kisi_sayisi: int | None = Field(default=None, description="Sirketli kisi turlerinde SIRKET BASINA kisi sayisi "
                                     "('ikiser kisi' -> 2); olcute_gore_kisi'de toplam kisi sayisi; yoksa null")
+    cogul_kisi: bool = Field(default=False, description="sirketten_kisi: komut SAYI vermeden birden fazla kisi istiyorsa "
+                             "true ('kisiler', 'yoneticiler', 'calisanlar'); tek kisi ya da sayi varsa false")
+    karma_komut: bool = Field(default=False, description="Komut HEM sirket sayfasini takip etmeyi HEM o sirketin "
+                              "calisanlariyla islemi istiyorsa true; yalniz biri isteniyorsa false")
     sayi: int | None = Field(default=None, description="olcute_gore_sirket: komutta istenen sirket sayisi; yoksa null")
     konum: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki yer adi, yalin (Istanbul); yoksa null")
     konum_anahtari: str | None = Field(default=None, description="Ayar listesindeki konum anahtari; listede yoksa null")
