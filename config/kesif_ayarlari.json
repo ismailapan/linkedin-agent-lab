@@ -23,6 +23,22 @@
         "bursa"
       ],
       "kaynak": "LinkedIn filtre önerisi (2026-12-24)"
+    },
+    "izmir": {
+      "ad": "İzmir, Türkiye",
+      "geo": "104162620",
+      "eslesme": [
+        "izmir"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-28)"
+    },
+    "konya": {
+      "ad": "Konya, Türkiye",
+      "geo": "101200780",
+      "eslesme": [
+        "konya"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-28)"
     }
   },
   "sektorler": {
@@ -118,6 +134,10 @@
     "rossmannturkiye": "2063071",
     "kaptan-demir-elik-end.-ve-tic.-a.-.": "929994",
     "t%c3%bcrk-trakt%c3%b6r": "1261255",
-    "turktraktor": "1261255"
+    "turktraktor": "1261255",
+    "sunman-oyuncak": "12660392",
+    "birle%c5%9fik-g%c3%bcmr%c3%bck-m%c3%bc%c5%9favirli%c4%9fi-ltd-%c5%9fti-": "3767959",
+    "seval-kablo": "10807655",
+    "brands-a-g%c4%b1da-ve-t%c3%bcketim-malz-i%cc%87thalat-i%cc%87hracat-san-ve-tic-ltd-%c5%9fti": "68365539"
   }
 }

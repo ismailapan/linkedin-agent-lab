@@ -103,8 +103,19 @@ Desteklenen hedef turleri:
   sehir verilmisse ("Netcad'den Ali Veli ve Aselsan'dan Ayse Kaya") tur = "diger" ver ve notlara
   "her kisi icin ayri komut ver" yaz.
 
-Bunun disindaki her sey (gonderi arama, yorum vb.) icin tur = "diger" ver ve
-"notlar" alanina ne istendigini kisaca yaz. Sirketin kendisini takip etmek ile calisanlarini takip etmek
+Listeleme: komut hicbir islem istemeden sirketleri ya da kisileri listelemeyi, gostermeyi, bulmayi ya da
+aramayi istiyorsa hedef turunu yukaridaki gibi sec, islemler = [] ve sadece_liste = true ver.
+  Ornekler: "Ankara'daki yazilim sirketlerini listele" -> olcute_gore_sirket; "Aselsan'in yoneticilerini goster" ->
+  sirketten_kisi; "Istanbul'daki lojistik sirketlerini ve CEO'larini goster" -> olcute_gore_sirketten_kisi;
+  "Ankara'daki Data Scientist'leri bul" -> olcute_gore_kisi; "Netcad'den Ahmet Yilmaz'i bul" -> adi_verilen_kisi;
+  "Ravelos sirketini bul" -> adi_verilen_sirket.
+Komut listelemenin yaninda bir islem de istiyorsa ("listele ve takip et", "bul ve baglanti kur") sadece_liste = false;
+islemi islemler'e yaz. "Baglanti kurabilecegim kisileri goster" bir islem istegi degildir, listelemedir.
+Sirketi TAKIP edip calisanlarini yalnizca GOSTERMEYI isteyen komut karma komuttur: sirket turunu sec
+(adi_verilen_sirket / olcute_gore_sirket), islemler = [follow], karma_komut = true.
+
+Bunun disindaki her sey (gonderi arama, yorum, "hakkinda bilgi ver" gibi sirket ya da kisi tanitimi istekleri vb.)
+icin tur = "diger", sadece_liste = false ver ve "notlar" alanina ne istendigini kisaca yaz. Sirketin kendisini takip etmek ile calisanlarini takip etmek
 farklidir: "X sirketini takip et" -> adi_verilen_sirket; "X'in CEO'sunu takip et" -> sirketten_kisi.
 Komut HEM sirket sayfasini takip etmeyi HEM calisanlarla islemi istiyorsa ("X'i takip et ve CEO'suna baglanti
 gonder"): tur = adi_verilen_sirket, karma_komut = true, islemler'e follow ve calisan islemini yaz; kod kullaniciya
@@ -143,6 +154,7 @@ Alanlar:
   yapilabilir; kisi turlerinde follow kisiyi takip etmek, connect baglanti istegi, message mesaj, like bulunan
   kisinin en yeni KENDI gonderisini begenmektir (bu gonderi aramak degildir; tur yine kisi turudur).
   Digerlerini de yaz, kod eler ve kullaniciya soyler.
+- sadece_liste: yukaridaki Listeleme kurali; islemler doluysa her zaman false.
 - anlasilan: komuttan ne anladigin, tek kisa cumle (Turkce).
 - notlar: yapilamayacak istekler ve nedenleri.
 

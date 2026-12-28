@@ -517,6 +517,8 @@ class Hedef(BaseModel):
         default=None, description="Sadece sektor olmayan ozel bir kavram icin arama kelimesi; yer adi ASLA degil")
     islemler: list[Literal["follow", "like", "connect", "message"]] = Field(
         default_factory=list, description="Komutta acikca istenen islemler")
+    sadece_liste: bool = Field(default=False, description="Komut hicbir islem istemeden yalnizca sirketleri ya da kisileri "
+                               "listelemeyi / gostermeyi / bulmayi istiyorsa true; islem varsa false")
     anlasilan: str = Field(description="Komuttan ne anladigin, tek kisa cumle (Turkce)")
     notlar: list[str] = Field(default_factory=list, description="Yapilamayacak istekler ve nedenleri")
 
@@ -601,9 +603,11 @@ class Criteria:
     generic: set = field(default_factory=set)                   # adi yalnizca bunlardan biri olan kart elenir (Q33)
     words: list[str] = field(default_factory=list)              # arama kelimesi adaylari (yer adi ASLA girmez)
     phrases: dict = field(default_factory=dict)                 # kullanicinin ifadeleri: tur -> ifade
+    listing: bool = False                                       # listeleme: onay yok, ogrenilen filtre kaydedilmez
 
     def lines(self) -> list[str]:
-        return list(self.described.values())
+        out = list(self.described.values())
+        return [d.replace("; onaylarsan kaydedilir", "") for d in out] if self.listing else out
 
 
 def use_location(c: Criteria, key: str, entry: dict, learned: bool):
@@ -758,6 +762,33 @@ def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme 
     picked = ordered[:min(limit, criteria.count)]
     outside = [c for c in picked if criteria.location_tokens and not location_match(c, criteria.location_tokens)]
     return Selection(picked, skipped, excluded, outside, filtered_out)
+
+
+def format_company_list(understood: str, search_lines: list[str], cards: list[CompanyCard], excluded: list,
+                        filtered_out: list[CompanyCard], notes: list[str], outside: list[CompanyCard] = (),
+                        location: str = "") -> str:
+    """Listeleme ciktisi: plan ve onay yok. Zaten takip edilen sirketler de listede, isaretli."""
+    lines = ["", "=" * 60, "LİSTE (şirket)", "=" * 60, f"Anlaşılan: {understood.strip() or '-'}",
+             "Arama    : tek şirket araması, yalnızca ilk sayfa"]
+    lines += [f"  - {d}" for d in search_lines]
+    lines.append(f"Şirketler: {len(cards) or 'bulunamadı'}")
+    for i, c in enumerate(cards, 1):
+        marks = ["takip ediyorsun"] if c.following == "takip ediliyor" else []
+        if c in outside:
+            marks.append(f"merkez {location} değil" if c.location else "merkez bilinmiyor")
+        lines += [f"  {i}. {c.name} | {c.industry or '-'} | merkez: {c.location or '-'} | {c.followers_text or '-'}"
+                  + (f"  <- {', '.join(marks)}" if marks else ""), f"     {c.url}"]
+    if excluded:
+        lines.append("Elenenler:")
+        lines += [f"  - {c.name}: {why}" for c, why in excluded]
+    if filtered_out:
+        lines.append(f"Merkezi {location} olmayanlar (atıldı): " + "; ".join(
+            f"{c.name} ({c.location or '-'})" for c in filtered_out[:6]))
+    if notes:
+        lines.append("Notlar:")
+        lines += [f"  - {x}" for x in notes]
+    lines += ["Yalnızca listelendi; hiçbir işlem yapılmadı.", "=" * 60]
+    return "\n".join(lines)
 
 
 def parse_exclusions(answer: str, size: int) -> set[int] | None:

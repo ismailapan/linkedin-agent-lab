@@ -15,6 +15,7 @@ Komutlar proje klasöründen çalıştırılır (`.env`, `linkedin_state.json` v
 ```
 python tools/save_session.py
 python agent.py "Ravelos'u takip et" --dry-run
+python agent.py "Ankara'daki toptan satış şirketlerini listele"
 python tools/inspect_pages.py --help
 python -m linkedin_agent.actions view https://www.linkedin.com/in/<kisi>
 ```
