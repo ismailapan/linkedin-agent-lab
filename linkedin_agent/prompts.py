@@ -137,7 +137,8 @@ Alanlar:
   olcute_gore_kisi'de toplam kisi sayisi. Komutta yoksa null.
 - sayi: olcute_gore_sirketten_kisi'de SIRKET sayisi ("2 sirketten" -> 2).
 - islemler: komutta ACIKCA istenen islemler (follow, like, connect, message). Sirketlerde sadece takip
-  yapilabilir; kisi turlerinde follow kisiyi takip etmek, connect baglanti istegi, message mesajdir.
+  yapilabilir; kisi turlerinde follow kisiyi takip etmek, connect baglanti istegi, message mesaj, like bulunan
+  kisinin en yeni KENDI gonderisini begenmektir (bu gonderi aramak degildir; tur yine kisi turudur).
   Digerlerini de yaz, kod eler ve kullaniciya soyler.
 - anlasilan: komuttan ne anladigin, tek kisa cumle (Turkce).
 - notlar: yapilamayacak istekler ve nedenleri.

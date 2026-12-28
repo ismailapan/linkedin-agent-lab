@@ -17,7 +17,7 @@ Kesif modu (komutta adres yoksa):
   python agent.py "Ankara'daki 3 Data Scientist'i takip et" [--dry-run]
   -> kisi kesfi: sirket(ler) -> kisi aramasi (ilk sayfa) -> model rolu tasiyanlari secer, kod denetler ->
      tek onay (e / h / "2,3 hariç" / d: mesaj sablonu) -> kisi kisi islem.
-  python agent.py "Netcad'den Ahmet Yilmaz'a baglanti kur" [--dry-run]
+  python agent.py "Netcad'den Ahmet Yilmaz'a baglanti kur ve son gonderisini begen" [--dry-run]
   python agent.py "Istanbul'daki Ayse Kaya'yi takip et" / "CTO Mehmet Demir'e baglanti kur"
   -> adi verilen kisi: sirket, sehir ya da unvan ipucu zorunlu; her ad icin tek arama, ad eslesmesini kod yapar;
      ayni adla 2-5 kisi cikarsa numarayla secersin, daha fazlasinda daha belirgin ipucu istenir.
@@ -42,9 +42,9 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 from playwright.async_api import Error as PlaywrightError
 
-from linkedin_agent.actions import (DAILY_LIMITS, LinkedInUyari, Result, _done_today, follow, follow_company, send_connection,
+from linkedin_agent.actions import (DAILY_LIMITS, LinkedInUyari, Result, _done_today, follow, follow_company, like_post, send_connection,
                      send_message, view_company, view_profile)
-from linkedin_agent.browser_tools import ALL_TOOLS, READ_ONLY_TOOLS, _log, session
+from linkedin_agent.browser_tools import ALL_TOOLS, READ_ONLY_TOOLS, _goto, _log, session
 from linkedin_agent.discovery import (MAX_COMPANIES, Eleme, FilterChanged, Hedef, HedefIstek, Secim, SektorSecimi, Selection, _card_line, build_criteria,
                        card_record, cards_for_model, code_exclusions, decide, finalize_keywords, format_criteria_plan,
                        format_discovery, learned_entry, load_settings, location_fallback, match_by_name,
@@ -566,9 +566,9 @@ async def _company_pool(llm, hedef, criteria, settings: dict, record: dict):
 # ---------------------------------------------------------------- kisi kesfi
 
 PERSON_TYPES = ("sirketten_kisi", "olcute_gore_sirketten_kisi", "olcute_gore_kisi")
-PERSON_STEPS = ("follow", "connect", "message")     # planner.ORDER sirasiyla calisir
+PERSON_STEPS = ("follow", "like", "connect", "message")     # planner.ORDER sirasiyla calisir
 MAX_SEARCHES_PER_COMPANY = 2                         # Q53
-SHORT = {"follow": "Takip", "connect": "Bağlantı", "message": "Mesaj"}
+SHORT = {"follow": "Takip", "like": "Beğeni", "connect": "Bağlantı", "message": "Mesaj"}
 
 
 async def _approve_people(size: int, has_msg: bool):
@@ -745,12 +745,10 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
     adimlar -> TEK onay (e / h / '2,4 hariç' / d) -> kisi kisi sabit islemler; LinkedIn uyarisinda hepsi durur."""
     print(f"[KESIF] Anlaşılan: {hedef.anlasilan}")
     dropped = []
-    if "like" in hedef.islemler:
-        dropped.append("Beğeni: keşifte yapılmaz; kişinin profil adresiyle ayrı komut ver.")
     actions = [a for a in ORDER if a in hedef.islemler and a in PERSON_STEPS]
     if not actions:
         record["status"] = "yapilacak islem yok"
-        print("Komutta kişiler için işlem (takip, bağlantı, mesaj) yok; hiçbir sayfa açılmadı.")
+        print("Komutta kişiler için işlem (takip, beğeni, bağlantı, mesaj) yok; hiçbir sayfa açılmadı.")
         for x in dropped + hedef.notlar:
             print(f"  - {x}")
         return
@@ -892,7 +890,8 @@ async def _plan_and_run_people(llm, command: str, understood: str, criteria, set
                     p.steps.remove("message")
                     p.dropped.append(f"Mesaj: {problem}")
             template = ""
-    record.update(kisiler=[person_record(p.card) | {"adimlar": p.steps} for p in picked],
+    record.update(kisiler=[person_record(p.card) | {"adimlar": p.steps, "atlanan": p.dropped} for p in picked],
+                  dropped=dropped,
                   elenen_kisi=len(log["excluded"]),
                   aramalar=log.get("record_searches") or [s[1:4] for s in log["searches"]],
                   sirketler=[name for name, _ in log["companies"]],
@@ -933,7 +932,7 @@ async def _plan_and_run_people(llm, command: str, understood: str, criteria, set
 
     results, stopped = [], False
     for i, p in enumerate(run, 1):
-        c = p.card
+        c, real = p.card, ""
         for step in p.steps:
             print(f"\n[ADIM {i}/{len(run)}] {c.name}: {LABELS[step]} ...")
             try:
@@ -941,6 +940,13 @@ async def _plan_and_run_people(llm, command: str, understood: str, criteria, set
                     r = await follow(session.page, c.url, dry_run=dry_run)
                 elif step == "connect":
                     r = await send_connection(session.page, c.url, dry_run=dry_run)
+                elif step == "like":      # kisinin en yeni KENDI gonderisi; sayfadaki ad secilen kisiyle eslesmeli
+                    if not real and "/in/acoa" in c.url.lower():   # kodlu adres: gercek adres profil acilinca gorunur
+                        await _goto(c.url, 2000)
+                        real = norm_profile(session.page.url)
+                    r = await like_post(session.page, real or c.url, dry_run=dry_run, expected_name=c.name)
+                elif step != "message":   # taninmayan adim asla mesaja donusmez
+                    raise ValueError(f"kisi hedefinde izinsiz adim: {step}")
                 else:
                     r = await send_message(session.page, c.url, template.replace("{ad}", c.name.split()[0]), dry_run=dry_run)
             except LinkedInUyari as e:
@@ -993,8 +999,6 @@ async def _named_people(llm, command: str, hedef, settings: dict, dry_run: bool,
     Ad modele ya da kayda gitmez (komut metni haric); sonrasi kisi kesfiyle ayni plan ve tek onay."""
     print(f"[KESIF] Anlaşılan: {hedef.anlasilan}")
     dropped, notes = [], [n.strip() for n in hedef.notlar if n and n.strip()]
-    if "like" in hedef.islemler:
-        dropped.append("Beğeni: keşifte yapılmaz; kişinin profil adresiyle ayrı komut ver.")
     actions = [a for a in ORDER if a in hedef.islemler and a in PERSON_STEPS]
     names, bad, keys = [], [], set()
     for raw in hedef.kisi_adlari:
@@ -1016,7 +1020,7 @@ async def _named_people(llm, command: str, hedef, settings: dict, dry_run: bool,
         return
     if not actions:
         record["status"] = "yapilacak islem yok"
-        print("Komutta kişiler için işlem (takip, bağlantı, mesaj) yok; hiçbir sayfa açılmadı.")
+        print("Komutta kişiler için işlem (takip, beğeni, bağlantı, mesaj) yok; hiçbir sayfa açılmadı.")
         for x in dropped + notes:
             print(f"  - {x}")
         return

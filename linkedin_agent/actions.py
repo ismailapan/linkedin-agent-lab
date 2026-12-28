@@ -36,6 +36,7 @@ WAIT_MS = 10000                                            # bir sonucun gorunme
 # yapilan tiklamalar bos gidebilir (More menusu acilmaz) ya da baska sayfaya gider (Message -> /messaging/compose/).
 OVERLAY_READY = '#msg-overlay-list-bubble-header__button, .msg-overlay-list-bubble'
 HYDRATE_MS = 6000
+DIALOG_MS = 6000                                            # acilan pencerenin iceriginin gelmesi / kapanmasi icin
 
 
 @dataclass
@@ -309,11 +310,17 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
     async def no_note_visible():
         return await no_note.first.is_visible()
 
-    seen = await _wait_for({"beklemede": lambda: top(pending), "notsuz": no_note_visible, "pencere": new_dialog})
-    if seen == "pencere" and await no_note.count():   # pencere ile buton ayni anda gelebilir
-        seen = "notsuz"
+    async def settle(checks: dict) -> str | None:
+        """Sonucu bekler. Pencere once bos kabuk ("0 bildirim") olarak acilip icerigi sonradan gelebiliyor ya da
+        gonderimden sonra gec kapanabiliyor; bu yuzden pencere gorulunce asil sonuc icin DIALOG_MS daha beklenir."""
+        seen = await _wait_for({**checks, "pencere": new_dialog})
+        if seen == "pencere":
+            seen = await _wait_for(checks, timeout_ms=DIALOG_MS) or ("pencere" if await new_dialog() else None)
+        return seen
+
+    seen = await settle({"beklemede": lambda: top(pending), "notsuz": no_note_visible})
     if seen == "pencere":
-        raise LinkedInUyari(f"Bağlantı kur sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
+        raise LinkedInUyari(f"Bağlantı kur sonrası beklenmeyen pencere: {(await _dialog_texts() or ['?'])[0]}")
     if seen == "notsuz":
         dialog_text = " ".join((await _dialog_texts())[0:1])
         if name.split()[0] not in dialog_text:
@@ -323,9 +330,9 @@ async def send_connection(page, url: str, dry_run: bool = False) -> Result:
         await human_click(page, no_note.first, timeout=5000)
         
         #await no_note.first.click(timeout=5000)
-        seen = await _wait_for({"beklemede": lambda: top(pending), "pencere": new_dialog})
+        seen = await settle({"beklemede": lambda: top(pending)})
         if seen == "pencere":
-            raise LinkedInUyari(f"Gönderim sonrası beklenmeyen pencere: {(await _dialog_texts())[0]}")
+            raise LinkedInUyari(f"Gönderim sonrası beklenmeyen pencere: {(await _dialog_texts() or ['?'])[0]}")
     if seen == "beklemede":
         return _finish(action, url, dry_run, Result("yapildi", f"{name} için bağlantı isteği gönderildi (Beklemede)."))
     return _finish(action, url, dry_run, Result(
@@ -653,8 +660,15 @@ async def _find_own_post(page, name: str):
     return None, 0, skipped
 
 
-async def like_post(page, url: str, dry_run: bool = False) -> Result:
-    """Profil adresi verilirse kisinin kendi yazdigi en yeni gonderiyi, gonderi adresi verilirse o gonderiyi beğenir.
+def _same_person(a: str, b: str) -> bool:
+    """Iki yazilis ayni kisi mi: kelimeler ayni, ya da kisa ad (en az 2 kelime) uzun adin basi ("Ad Soyad" / "Ad Soyad, PhD")."""
+    short, long_ = sorted((re.findall(r"\w+", x.casefold()) for x in (a, b)), key=len)
+    return short == long_ or (len(short) >= 2 and long_[:len(short)] == short)
+
+
+async def like_post(page, url: str, dry_run: bool = False, expected_name: str | None = None) -> Result:
+    """expected_name verilirse (kesif) etkinlik sayfasindaki ad ona uymadikca beğenilmez.
+    Profil adresi verilirse kisinin kendi yazdigi en yeni gonderiyi, gonderi adresi verilirse o gonderiyi beğenir.
     Zaten tepki verilmis gonderiye dokunmaz; 'Gönder', 'Yorum yap', 'Paylaş' butonlarina asla basmaz."""
     action = "like_post"
     is_post = any(p in url for p in POST_PATHS)
@@ -683,6 +697,9 @@ async def like_post(page, url: str, dry_run: bool = False) -> Result:
         name = re.sub(r"^\(\d+\)\s*", "", parts[-2]) if len(parts) >= 3 else ""
         if not name:
             return _finish(action, url, dry_run, Result("yapilamadi", "Etkinlik sayfasında kişinin adı okunamadı."))
+        if expected_name and not _same_person(name, expected_name):
+            return _finish(action, url, dry_run, Result(
+                "yapilamadi", "Açılan etkinlik sayfası seçilen kişiye ait görünmüyor; beğenilmedi."))
         btn, position, skipped = await _find_own_post(page, name)
         where = f"{name} kişisinin en yeni kendi gönderisi (sıra {position}, {skipped} gönderi atlandı)"
         if btn is None:
