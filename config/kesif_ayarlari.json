@@ -1,5 +1,5 @@
 {
-  "_aciklama": "Kesif modu ayarlari. Kimlikler LinkedIn'in arama filtre kutusundan otomatik ogrenilir ve plan onaylaninca buraya yazilir (elle de eklenebilir); tahminle eklenmez. LinkedIn kayitli bir kimligi kabul etmezse kayit silinip yeniden ogrenilir. 'eslesme': kart merkez satirinda aranacak kelimeler (buyuk/kucuk harf ve Turkce karakter fark etmez). 'roller': kisi aramasinda kullanilan rol gruplari (terimler OR ile aranir; en fazla 6 terim/100 karakter). 'varsayilan_roller': komutta rol yoksa sirayla aranacak gruplar (sirket basina en fazla ilk ikisi). 'sirket_kimlikleri': sirket sayfasindan okunan sayisal kimlikler (otomatik).",
+  "_aciklama": "Kesif modu ayarlari. Kimlikler LinkedIn'in arama filtre kutusundan otomatik ogrenilir ve plan onaylaninca buraya yazilir (elle de eklenebilir); tahminle eklenmez. LinkedIn kayitli bir kimligi kabul etmezse kayit silinip yeniden ogrenilir. 'eslesme': kart merkez satirinda aranacak kelimeler (buyuk/kucuk harf ve Turkce karakter fark etmez). 'roller': kisi aramasinda kullanilan rol gruplari (terimler OR ile aranir; en fazla 6 terim/100 karakter). 'varsayilan_roller': komutta rol yoksa sirayla aranacak gruplar (sirket basina en fazla ilk ikisi). 'buyukluk.kademeler': komut 'en buyuk' derse ve yeterli sirket cikmazsa sirayla denenecek calisan araliklari. 'sirket_kimlikleri': sirket sayfasindan okunan sayisal kimlikler (otomatik).",
   "konumlar": {
     "istanbul": {
       "ad": "İstanbul, Türkiye",
@@ -72,6 +72,22 @@
         "134"
       ],
       "kaynak": "LinkedIn filtre önerisi (2026-12-27)"
+    },
+    "toptan satis": {
+      "ad": "Toptan Satış",
+      "kimlikler": [
+        "133"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-31)"
+    },
+    "perakende": {
+      "ad": "Perakende Satış + Perakende Satış Giyim ve Moda + Perakende Satış Market Ürünleri",
+      "kimlikler": [
+        "27",
+        "19",
+        "22"
+      ],
+      "kaynak": "LinkedIn filtre önerisi (2026-12-31)"
     }
   },
   "buyukluk": {
@@ -81,6 +97,26 @@
         "G",
         "H",
         "I"
+      ],
+      "kademeler": [
+        {
+          "ad": "501–1.000 çalışan",
+          "kodlar": [
+            "F"
+          ]
+        },
+        {
+          "ad": "201–500 çalışan",
+          "kodlar": [
+            "E"
+          ]
+        },
+        {
+          "ad": "51–200 çalışan",
+          "kodlar": [
+            "D"
+          ]
+        }
       ]
     }
   },
@@ -138,6 +174,9 @@
     "sunman-oyuncak": "12660392",
     "birle%c5%9fik-g%c3%bcmr%c3%bck-m%c3%bc%c5%9favirli%c4%9fi-ltd-%c5%9fti-": "3767959",
     "seval-kablo": "10807655",
-    "brands-a-g%c4%b1da-ve-t%c3%bcketim-malz-i%cc%87thalat-i%cc%87hracat-san-ve-tic-ltd-%c5%9fti": "68365539"
+    "brands-a-g%c4%b1da-ve-t%c3%bcketim-malz-i%cc%87thalat-i%cc%87hracat-san-ve-tic-ltd-%c5%9fti": "68365539",
+    "cimentas": "113274",
+    "altinyildizclassics": "5325089",
+    "ege-seramik": "293768"
   }
 }

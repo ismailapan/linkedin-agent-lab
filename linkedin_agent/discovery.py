@@ -47,6 +47,49 @@ def settings_key(phrase: str) -> str:
     return norm_name(phrase)[:40]
 
 
+SECTOR_SPLIT_RX = re.compile(r"\s*\|\s*|\s+(?:ya\s+da|veya|yahut)\s+", re.I)
+MAX_SECTOR_PHRASES = 3   # "toptan satış ya da perakende": komut basina en fazla ayri sektor
+
+
+def split_sectors(text: str | None) -> list[str]:
+    """'toptan satış ya da perakende' / 'tekstil | gıda' -> ayri sektor ifadeleri (tekrarsiz). "ve" bolmez:
+    LinkedIn sektor adlarinda geciyor ("İthalat ve İhracat")."""
+    parts = {}
+    for p in SECTOR_SPLIT_RX.split(" ".join((text or "").split())):
+        p = p.strip(" ,;")[:60]
+        if settings_key(p):
+            parts.setdefault(settings_key(p), p)
+    return list(parts.values())
+
+
+def narrower_key(phrase: str, key: str) -> bool:
+    """Kayitli anahtar ifadeyle baslayip ona kelime ekliyor: ifadenin yalnizca bir alt dalidir ('toptan satis' ya da
+    'toptancı' -> 'toptan satis ithalat ve ihracat'). Boyle bir kayit kullanilmaz, ifade LinkedIn'den ogrenilir."""
+    p, k = settings_key(phrase).split(), settings_key(key).split()
+    same = lambda a, b: a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)))   # toptanci ~ toptan
+    return bool(p) and len(p) < len(k) and all(same(a, b) for a, b in zip(p, k))
+
+
+def _plain(text: str) -> str:
+    """Harf harf sadelestirme; uzunluk DEGISMEZ (user_spelling konumlari kullanir)."""
+    return "".join((unicodedata.normalize("NFKD", {"İ": "i", "I": "i", "ı": "i"}.get(ch, ch.lower())) or ch)[0] for ch in text)
+
+
+def user_spelling(command: str, phrase: str | None) -> str | None:
+    """Model 'toptan satis' gibi Turkce harfsiz yazabiliyor; filtre kutusuna kullanicinin yazdigi hali gitsin."""
+    want = _plain(" ".join((phrase or "").split()))
+    if not want:
+        return phrase
+    text = unicodedata.normalize("NFC", " ".join(command.split()))
+    m = re.search(r"(?<!\w)" + re.escape(want), _plain(text))
+    return text[m.start():m.end()] if m else phrase
+
+
+def wants_biggest(command: str) -> bool:
+    """Komut 'en büyük' diyor mu (sira istegi; yalniz 'büyük' 1.001+ sinirinda kalir)."""
+    return bool(re.search(r"(?<!\w)en\s+buyuk", _plain(command)))
+
+
 def settings_for_prompt(settings: dict) -> str:
     """Modele sadece anahtar ve okunur ad gider; kimlik numaralari gitmez."""
     lines = ["konumlar:"] + [f"  {k}: {v['ad']}" for k, v in settings.get("konumlar", {}).items()]
@@ -97,6 +140,8 @@ class CompanyCard:
     following: str | None = None   # "takip ediliyor" | "takip edilmiyor" | None
     about: str = ""              # kisa aciklama (modele sadece secim icin)
     parent: str = ""             # "Sayfa: X" satiri varsa X: bu kart X'in alt (vitrin) sayfasi (Q36)
+    size: str = ""               # "en buyuk N" aramasinda bulundugu calisan kademesi ("501–1.000 çalışan")
+    band: int = 0                # o kademenin sirasi (0 = en buyuk)
 
     def summary(self) -> str:
         parts = [self.name, self.industry, f"merkez: {self.location}" if self.location else "", self.followers_text]
@@ -165,6 +210,13 @@ class FilterChanged(RuntimeError):
     @property
     def changed(self) -> set[str]:
         return {k for k in set(self.want) | set(self.got) if self.want.get(k) != self.got.get(k)}
+
+    def kept(self, param: str) -> set[str]:
+        """LinkedIn'in adreste biraktigi kimlikler."""
+        try:
+            return {str(x) for x in json.loads(self.got.get(param) or "[]")}
+        except (ValueError, TypeError):
+            return set()
 
 
 def search_filters(url: str) -> dict:
@@ -384,7 +436,9 @@ async def resolve_filter(page, kind: str, phrase: str, choose=None) -> FilterBox
     if kind == "konum":
         targets = rank_suggestions(phrase, res.suggestions)[:1]
     else:
-        nums = list(await choose(res.suggestions)) if choose else [1]
+        # Birebir ayni adli sektor varsa yalniz o: alt dallari (ornegin ithalat/ihracat) eklenmez, modele sorulmaz
+        exact = [i for i, s in enumerate(res.suggestions, 1) if _fold(s) == _fold(phrase)]
+        nums = exact[:1] or (list(await choose(res.suggestions)) if choose else [1])
         targets = [res.suggestions[i - 1] for i in dict.fromkeys(nums)
                    if isinstance(i, int) and 1 <= i <= len(res.suggestions)][:MAX_SECTORS]
         if not targets:
@@ -480,7 +534,8 @@ def decide(cards: list[CompanyCard], exact: list[CompanyCard], sel: "Secim | Non
 def card_record(card: CompanyCard) -> dict:
     """runs.jsonl icin kisa kayit (herkese acik sirket bilgisi)."""
     d = asdict(card)
-    d.pop("about", None)
+    for k in ("about", "band") + (() if card.size else ("size",)):
+        d.pop(k, None)
     return d
 
 
@@ -510,7 +565,8 @@ class Hedef(BaseModel):
     sayi: int | None = Field(default=None, description="olcute_gore_sirket: komutta istenen sirket sayisi; yoksa null")
     konum: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki yer adi, yalin (Istanbul); yoksa null")
     konum_anahtari: str | None = Field(default=None, description="Ayar listesindeki konum anahtari; listede yoksa null")
-    sektor: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki sektor/alan ifadesi; yoksa null")
+    sektor: str | None = Field(default=None, description="olcute_gore_sirket: komuttaki sektor/alan ifadesi; birden cok "
+                               "sektor varsa ' | ' ile ayrilmis; yoksa null")
     sektor_anahtari: str | None = Field(default=None, description="Ayar listesindeki sektor anahtari; listede yoksa null")
     buyuk: bool = Field(default=False, description="Komut 'buyuk' sirket istiyorsa true")
     anahtar_kelime: str | None = Field(
@@ -538,6 +594,10 @@ class Secim(BaseModel):
     secim: int | None = Field(description="Secilen kartin numarasi; hicbiri uygun degilse null")
     emin: bool = Field(description="Secimden emin misin")
     gerekce: str = Field(description="Tek kisa cumle (Turkce)")
+
+
+def _size(c: CompanyCard) -> str:
+    return f" | {c.size}" if c.size else ""
 
 
 def _card_line(c: CompanyCard) -> str:
@@ -588,6 +648,26 @@ class Eleme(BaseModel):
 # ---------------------------------------------------------------- olcute gore sirket bulma
 
 @dataclass
+class Source:
+    """Aramadaki bir filtrenin nereden geldigi (eskimis kaydi bulup yenilemek icin)."""
+    section: str        # "konumlar" | "sektorler"
+    key: str
+    phrase: str         # kullanicinin ifadesi
+    ids: list[str]
+    learned: bool       # bu komutta ogrenildi (kayitli degil)
+
+
+@dataclass
+class SectorPart:
+    """Komuttaki bir sektor ifadesi. entry None ve why bos: henuz cozulmedi; why dolu: LinkedIn'de bulunamadi."""
+    phrase: str
+    key: str = ""
+    entry: dict | None = None
+    learned: bool = False
+    why: str = ""
+
+
+@dataclass
 class Criteria:
     """Kodun denetiminden gecmis arama tanimi."""
     count: int
@@ -597,17 +677,23 @@ class Criteria:
     location_name: str = ""
     described: dict = field(default_factory=dict)               # plan ekraninda "Arama" satirlari (tur -> satir)
     notes: list[str] = field(default_factory=list)
-    pending: dict = field(default_factory=dict)                 # ayarda yok, filtre kutusuyla cozulecek: tur -> ifade
-    sources: dict = field(default_factory=dict)                 # filtre parametresi -> (bolum, anahtar, yeni mi)
+    pending: dict = field(default_factory=dict)                 # ayarda yok, filtre kutusuyla cozulecek:
+                                                                # {"konum": ifade, "sektor": [ifadeler]}
+    sources: dict = field(default_factory=dict)                 # filtre parametresi -> [Source]
+    sectors: list[SectorPart] = field(default_factory=list)     # komuttaki sektorler ("ya da" ile birden cok olabilir)
+    searches: int = 1                                           # yapilan sirket aramasi sayisi (calisan kademeleri)
     new_entries: list = field(default_factory=list)             # onayda ayara yazilacak (bolum, anahtar, kayit)
     generic: set = field(default_factory=set)                   # adi yalnizca bunlardan biri olan kart elenir (Q33)
     words: list[str] = field(default_factory=list)              # arama kelimesi adaylari (yer adi ASLA girmez)
-    phrases: dict = field(default_factory=dict)                 # kullanicinin ifadeleri: tur -> ifade
     listing: bool = False                                       # listeleme: onay yok, ogrenilen filtre kaydedilmez
 
     def lines(self) -> list[str]:
         out = list(self.described.values())
         return [d.replace("; onaylarsan kaydedilir", "") for d in out] if self.listing else out
+
+    def search_line(self) -> str:
+        return "Arama    : " + ("tek şirket araması, yalnızca ilk sayfa" if self.searches == 1 else
+                                f"{self.searches} şirket araması (çalışan sayısı kademeleri), hepsinde yalnızca ilk sayfa")
 
 
 def use_location(c: Criteria, key: str, entry: dict, learned: bool):
@@ -615,7 +701,7 @@ def use_location(c: Criteria, key: str, entry: dict, learned: bool):
     c.location_tokens = [norm_name(t) for t in entry.get("eslesme", [])] or [norm_name(entry["ad"].split(",")[0])]
     c.location_name = entry["ad"]
     c.generic.update(c.location_tokens)
-    c.sources["companyHqGeo"] = ("konumlar", key, learned)
+    c.sources["companyHqGeo"] = [Source("konumlar", key, c.pending.get("konum") or key, [entry["geo"]], learned)]
     tail = "LinkedIn önerisi; onaylarsan kaydedilir" if learned else "kayıtlı"
     c.described["konum"] = f"Konum filtresi: {entry['ad']} ({tail}; şirketin o konumda ofisi olması yeterli)"
     c.pending.pop("konum", None)
@@ -632,22 +718,74 @@ def location_fallback(c: Criteria, loc: str, why: str):
     c.pending.pop("konum", None)
 
 
-def use_sector(c: Criteria, key: str, entry: dict, learned: bool):
-    c.filters["industryCompanyVertical"] = list(entry["kimlikler"])
-    c.sources["industryCompanyVertical"] = ("sektorler", key, learned)
-    tail = " (LinkedIn önerisi; onaylarsan kaydedilir)" if learned else ""
-    c.described["sektor"] = f"Sektör filtresi: {entry['ad']}{tail}"
+def _sector_filters(c: Criteria):
+    """Bulunan sektorlerin kimliklerini TEK filtrede birlestirir (LinkedIn ayni filtredeki kimlikleri 'ya da' sayar)."""
+    found = [p for p in c.sectors if p.entry]
+    param = "industryCompanyVertical"
+    if found:
+        c.filters[param] = list(dict.fromkeys(i for p in found for i in p.entry["kimlikler"]))
+        c.sources[param] = [Source("sektorler", p.key, p.phrase, list(p.entry["kimlikler"]), p.learned) for p in found]
+        names = list(dict.fromkeys(p.entry["ad"] for p in found))
+        tail = " (LinkedIn önerisi; onaylarsan kaydedilir)" if any(p.learned for p in found) else ""
+        c.described["sektor"] = f"Sektör filtresi: {' ya da '.join(names)}{tail}"
+    else:
+        for d in (c.filters, c.sources):
+            d.pop(param, None)
+        c.described.pop("sektor", None)
+    waiting = [p.phrase for p in c.sectors if not p.entry and not p.why]
     c.pending.pop("sektor", None)
+    if waiting:
+        c.pending["sektor"] = waiting
 
 
-def sector_fallback(c: Criteria, sec: str, why: str):
-    """Q32: sektor kimligi yok -> ifade arama kelimesi olur."""
-    c.filters.pop("industryCompanyVertical", None)
-    c.sources.pop("industryCompanyVertical", None)
-    c.words.append(sec)
-    c.described["sektor"] = f"Sektör: {sec} (sektör filtresi yok; kelimeyle arandı)"
-    c.notes.append(f"{why}; '{sec}' arama kelimesi olarak kullanıldı.")
-    c.pending.pop("sektor", None)
+def _sector_part(c: Criteria, phrase: str) -> SectorPart:
+    part = next((p for p in c.sectors if p.phrase == phrase), None)
+    if part is None:
+        part = SectorPart(phrase)
+        c.sectors.append(part)
+    return part
+
+
+def use_sector(c: Criteria, key: str, entry: dict, learned: bool, phrase: str):
+    part = _sector_part(c, phrase)
+    part.key, part.entry, part.learned, part.why = key, entry, learned, ""
+    _sector_filters(c)
+
+
+def sector_fallback(c: Criteria, phrase: str, why: str):
+    """Bu ifadenin LinkedIn sektoru bulunamadi; ne yapilacagina hepsi cozulunce settle_sectors karar verir."""
+    part = _sector_part(c, phrase)
+    part.entry, part.why = None, why
+    _sector_filters(c)
+
+
+def drop_company_filters(c: Criteria):
+    """Kisi aramasinda yalnizca konum kullanilir: sektor, buyukluk ve kelime olcutleri cikarilir."""
+    c.sectors = []
+    _sector_filters(c)
+    c.filters.pop("companySize", None)
+    for k in ("buyukluk", "kelime"):
+        c.described.pop(k, None)
+    c.words, c.keywords = [], ""
+
+
+def settle_sectors(c: Criteria):
+    """Butun sektorler cozuldukten sonra. Hicbirinin kimligi yoksa ifadeler arama kelimesi olur (Q32; birden coksa
+    OR ile). En az biri bulunduysa digerleri kelime YAPILMAZ (filtreyle birlikte aramayi daraltirdi), not dusulur."""
+    missing = [p for p in c.sectors if p.why]
+    if not missing:
+        return
+    found, notes = [p for p in c.sectors if p.entry], []
+    if found:
+        notes = [f"{p.why}; '{p.phrase}' aramaya katılmadı, diğer sektörle arandı." for p in missing]
+    else:
+        names = [p.phrase for p in missing]
+        word = names[0] if len(names) == 1 else " OR ".join(f'"{n}"' if " " in n else n for n in names)
+        if word not in c.words:
+            c.words.append(word)
+        c.described["sektor"] = f"Sektör: {' ya da '.join(names)} (sektör filtresi yok; kelimeyle arandı)"
+        notes = [f"{p.why}; '{p.phrase}' arama kelimesi olarak kullanıldı." for p in missing]
+    c.notes += [n for n in notes if n not in c.notes]
 
 
 def finalize_keywords(c: Criteria):
@@ -682,20 +820,32 @@ def build_criteria(hedef: Hedef, settings: dict) -> Criteria:
     c = Criteria(count=count, notes=notes)
     konumlar, sektorler = settings.get("konumlar", {}), settings.get("sektorler", {})
     loc = " ".join((hedef.konum or "").split())[:60]
-    sec = " ".join((hedef.sektor or "").split())[:60]
+    secs = split_sectors(hedef.sektor)
+    if len(secs) > MAX_SECTOR_PHRASES:
+        notes.append(f"Komut başına en fazla {MAX_SECTOR_PHRASES} sektör; aranmayanlar: {', '.join(secs[MAX_SECTOR_PHRASES:])}.")
+        secs = secs[:MAX_SECTOR_PHRASES]
     # Model anahtari secmediyse bile ifade kayitli bir anahtara denk geliyorsa o kullanilir (onbellek, Q38)
     loc_key = hedef.konum_anahtari if hedef.konum_anahtari in konumlar else settings_key(loc) if loc else None
-    sec_key = hedef.sektor_anahtari if hedef.sektor_anahtari in sektorler else settings_key(sec) if sec else None
-    c.phrases = {k: v for k, v in (("konum", loc), ("sektor", sec)) if v}
+    if loc:
+        c.pending["konum"] = loc
     if loc_key in konumlar:
         use_location(c, loc_key, konumlar[loc_key], learned=False)
     elif loc:
-        c.pending["konum"] = loc
         c.location_tokens, c.location_name = [norm_name(loc)], loc
-    if sec_key in sektorler:
-        use_sector(c, sec_key, sektorler[sec_key], learned=False)
-    elif sec:
-        c.pending["sektor"] = sec
+    # Modelin sectigi anahtar yalniz tek sektorde ve ifadeden dar degilse kullanilir; ifadenin kendi kaydi hep onceliklidir
+    model_key = hedef.sektor_anahtari if hedef.sektor_anahtari in sektorler else None
+    if not secs and model_key and not hedef.sektor:
+        secs = [model_key]
+    for sec in secs:
+        key = settings_key(sec)
+        if key not in sektorler and len(secs) == 1 and model_key and not narrower_key(sec, model_key):
+            key = model_key
+        c.generic.update(norm_name(w) for w in (sec, key))
+        if key in sektorler:
+            use_sector(c, key, sektorler[key], learned=False, phrase=sec)
+        else:
+            _sector_part(c, sec)
+    _sector_filters(c)
     if hedef.buyuk:
         k = settings.get("buyukluk", {}).get("buyuk")
         if k:
@@ -704,7 +854,7 @@ def build_criteria(hedef: Hedef, settings: dict) -> Criteria:
     if hedef.anahtar_kelime and hedef.anahtar_kelime.strip():
         c.words.append(" ".join(hedef.anahtar_kelime.split()))
     # Q33: adi yalnizca arama kelimesi / yer / sektor ifadesi olan sayfalar ("Oyun", "Ankara", "Teknoloji")
-    for w in [loc, sec, hedef.anahtar_kelime or "", loc_key or "", sec_key or ""]:
+    for w in [loc, hedef.anahtar_kelime or "", loc_key or ""]:
         if norm_name(w):
             c.generic.add(norm_name(w))
     finalize_keywords(c)
@@ -738,10 +888,12 @@ def code_exclusions(cards: list[CompanyCard], criteria: Criteria) -> dict[int, s
 
 
 def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme | None, limit: int,
-                     code_excluded: dict[int, str] | None = None, skip_following: bool = True) -> Selection:
+                     code_excluded: dict[int, str] | None = None, skip_following: bool = True,
+                     count: int | None = None) -> Selection:
     """Q11/Q27 kurallari: kodun ve modelin elediklerini cikar; zaten takip edilenleri atla; merkezi konumla
     eslesenler once (takipciye gore), digerleri (merkezi baska yerde ya da bilinmeyen, Q37) sadece yetmezse.
-    Konum filtresi yoksa (Q32) merkez eslesmeyenler atilir."""
+    Konum filtresi yoksa (Q32) merkez eslesmeyenler atilir. "En buyuk N"de once calisan kademesi, sonra takipci.
+    count: criteria.count yerine (kisi kesfi yedek sirketleri de ister)."""
     numbers = {c.no for c in cards}
     reasons = {e.no: e.neden.strip() for e in (eleme.elenenler if eleme else []) if e.no in numbers}
     reasons.update({n: why for n, why in (code_excluded or {}).items() if n in numbers})
@@ -749,7 +901,7 @@ def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme 
     rest = [c for c in cards if c.no not in reasons]
     skipped = [c for c in rest if skip_following and c.following == "takip ediliyor"]
     rest = [c for c in rest if c not in skipped]   # kisi kesfinde takip edilen sirket de aday (skip_following=False)
-    by_followers = lambda c: -(c.followers or 0)
+    by_followers = lambda c: (c.band, -(c.followers or 0))
     filtered_out = []
     if criteria.location_tokens:
         home = sorted([c for c in rest if location_match(c, criteria.location_tokens)], key=by_followers)
@@ -759,24 +911,24 @@ def select_companies(cards: list[CompanyCard], criteria: Criteria, eleme: Eleme 
         ordered = home + away
     else:
         ordered = sorted(rest, key=by_followers)
-    picked = ordered[:min(limit, criteria.count)]
+    picked = ordered[:min(limit, count or criteria.count)]
     outside = [c for c in picked if criteria.location_tokens and not location_match(c, criteria.location_tokens)]
     return Selection(picked, skipped, excluded, outside, filtered_out)
 
 
 def format_company_list(understood: str, search_lines: list[str], cards: list[CompanyCard], excluded: list,
                         filtered_out: list[CompanyCard], notes: list[str], outside: list[CompanyCard] = (),
-                        location: str = "") -> str:
+                        location: str = "", search_line: str = "Arama    : tek şirket araması, yalnızca ilk sayfa") -> str:
     """Listeleme ciktisi: plan ve onay yok. Zaten takip edilen sirketler de listede, isaretli."""
     lines = ["", "=" * 60, "LİSTE (şirket)", "=" * 60, f"Anlaşılan: {understood.strip() or '-'}",
-             "Arama    : tek şirket araması, yalnızca ilk sayfa"]
+             search_line]
     lines += [f"  - {d}" for d in search_lines]
     lines.append(f"Şirketler: {len(cards) or 'bulunamadı'}")
     for i, c in enumerate(cards, 1):
         marks = ["takip ediyorsun"] if c.following == "takip ediliyor" else []
         if c in outside:
             marks.append(f"merkez {location} değil" if c.location else "merkez bilinmiyor")
-        lines += [f"  {i}. {c.name} | {c.industry or '-'} | merkez: {c.location or '-'} | {c.followers_text or '-'}"
+        lines += [f"  {i}. {c.name} | {c.industry or '-'} | merkez: {c.location or '-'} | {c.followers_text or '-'}{_size(c)}"
                   + (f"  <- {', '.join(marks)}" if marks else ""), f"     {c.url}"]
     if excluded:
         lines.append("Elenenler:")
@@ -803,7 +955,7 @@ def parse_exclusions(answer: str, size: int) -> set[int] | None:
 def format_criteria_plan(understood: str, criteria: Criteria, total: int, sel: Selection, dropped: list[str],
                          notes: list[str], dry_run: bool) -> str:
     lines = ["", "=" * 60, "PLAN (kesif: olcute gore sirket)", "=" * 60, f"Anlaşılan: {understood.strip() or '-'}",
-             "Arama    : tek şirket araması, yalnızca ilk sayfa"]
+             criteria.search_line()]
     lines += [f"  - {d}" for d in criteria.lines()]
     lines.append(f"Bulunan  : {total} kart; istenen {criteria.count}, seçilen {len(sel.picked)}")
     if sel.picked:
@@ -811,7 +963,7 @@ def format_criteria_plan(understood: str, criteria: Criteria, total: int, sel: S
         for i, c in enumerate(sel.picked, 1):
             flag = ("" if c not in sel.outside else "  <- merkez bilinmiyor" if not c.location
                     else f"  <- merkez {criteria.location_name} değil")
-            lines += [f"  {i}. {c.name} | {c.industry or '-'} | merkez: {c.location or '-'} | {c.followers_text or '-'}{flag}",
+            lines += [f"  {i}. {c.name} | {c.industry or '-'} | merkez: {c.location or '-'} | {c.followers_text or '-'}{_size(c)}{flag}",
                       f"     {c.url}"]
     else:
         lines.append("Takip edilecek şirketler: yok")

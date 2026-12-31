@@ -130,8 +130,13 @@ Alanlar:
 - konum_anahtari: konum asagidaki listedeki bir anahtara karsilik geliyorsa O anahtar; degilse null.
   Listede olmayan yerler de gecerlidir: anahtar null kalir, kod LinkedIn'den ogrenir.
 - sektor: komuttaki sektor ya da is alani, yalin ("teknoloji", "yazilim", "oyun", "tekstil", "lojistik");
-  yoksa null. Yer adini ya da "sirket" kelimesini buraya yazma.
-- sektor_anahtari: sektor asagidaki listedeki bir anahtara karsilik geliyorsa O anahtar; degilse null.
+  yoksa null. Yer adini ya da "sirket" kelimesini buraya yazma. Komutta birden cok AYRI sektor varsa aralarina
+  " | " koy ("toptan satis ya da perakende" -> "toptan satis | perakende"; "tekstil ve gida sirketleri" ->
+  "tekstil | gida"). Isi yapani degil alani yaz ve Turkce harfleri koru ("toptancı şirketler" -> "toptan satış",
+  "yazılımcı firmalar" -> "yazılım"). Tek bir alanin adi olan ifadeyi bolme ("ithalat ve ihracat", "arastirma ve gelistirme").
+- sektor_anahtari: sektor asagidaki listedeki bir anahtarla AYNI alani anlatiyorsa O anahtar; degilse null.
+  Anahtar komuttaki sektorun yalnizca bir alt daliysa null ver ("toptan satis" icin "toptan satis ithalat ve
+  ihracat" secilmez). Birden cok sektorde her zaman null.
   Listede olmayan sektorler de gecerlidir: anahtar null kalir, kod LinkedIn'den ogrenir.
 - buyuk: komut "buyuk" sirket istiyorsa true. "Kucuk", "orta" gibi ifadeler icin false ver ve notlara yaz.
 - anahtar_kelime: SADECE bir sektor/is alani olmayan, sirket aciklamasinda aranacak ozel bir kavram varsa

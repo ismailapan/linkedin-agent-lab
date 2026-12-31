@@ -54,7 +54,8 @@ from linkedin_agent.discovery import (MAX_COMPANIES, Eleme, FilterChanged, Hedef
                        format_criteria_plan,
                        format_discovery, learned_entry, load_settings, location_fallback, match_by_name,
                        parse_exclusions, resolve_filter, save_settings, search_companies, sector_fallback,
-                       select_companies, settings_for_prompt, use_location, use_sector)
+                       select_companies, settings_for_prompt, settle_sectors, split_sectors, drop_company_filters, use_location, use_sector,
+                       user_spelling, wants_biggest)
 from linkedin_agent.people import (MAX_NAME_MATCHES, MAX_PEOPLE, KisiSecimi, MesajTaslagi, PickedPerson, clean_person_name, company_id,
                     forget_company_id, in_location, name_match, name_tokens, norm_profile, person_record, role_queries, search_people,
                     term_in)
@@ -282,6 +283,8 @@ async def run_discovery(command: str, dry_run: bool):
             record["status"] = f"hedef cikarilamadi: {_short(err, 200)}"
             print(f"[HATA] Komut anlasilamadi: {_short(err, 200)}")
             return
+        hedef.konum = user_spelling(command, hedef.konum)
+        hedef.sektor = " | ".join(user_spelling(command, p) for p in split_sectors(hedef.sektor)) or None
         record["hedef"] = hedef.model_dump(exclude={"anlasilan", "notlar", "kisi_adlari"}, exclude_none=True)
         if hedef.kisi_adlari:
             record["hedef"]["kisi_adi_sayisi"] = len(hedef.kisi_adlari)     # adlar kayda yazilmaz
@@ -440,7 +443,10 @@ async def _learn_filter(llm, criteria, kind: str, phrase: str, record: dict):
     record.setdefault("filtre_kutusu", []).append(box.record())
     if box.ids:
         section, key, entry = learned_entry(box)
-        (use_location if kind == "konum" else use_sector)(criteria, key, entry, learned=True)
+        if kind == "konum":
+            use_location(criteria, key, entry, learned=True)
+        else:
+            use_sector(criteria, key, entry, learned=True, phrase=phrase)
         criteria.new_entries = [e for e in criteria.new_entries if e[:2] != (section, key)] + [(section, key, entry)]
         print(f"[FILTRE] LinkedIn önerisi uygulandı: {' + '.join(box.chosen)}")
         if box.note:
@@ -457,17 +463,19 @@ async def _search(llm, criteria, settings: dict, record: dict):
     try:
         return await search_companies(session.page, criteria.keywords, criteria.filters)
     except FilterChanged as e:
-        stale = [(p, criteria.sources[p]) for p in sorted(e.changed) if p in criteria.sources]
-        if not stale or len(stale) != len(e.changed) or any(learned for _, (_, _, learned) in stale):
+        # Yalniz LinkedIn'in dusurdugu kimlikleri tasiyan kayitlar eskimistir ("ya da" ile birden cok sektor olabilir)
+        stale = [s for p in sorted(e.changed) for s in criteria.sources.get(p, []) if set(s.ids) - e.kept(p)]
+        if not stale or not e.changed <= set(criteria.sources) or any(s.learned for s in stale):
             raise   # buyukluk/kelime degisti ya da az once ogrenilen kimlik tutmadi: tahmin yok, dur
-        for param, (section, key, _) in stale:
-            kind = "konum" if section == "konumlar" else "sektor"
-            settings.get(section, {}).pop(key, None)
+        for s in stale:
+            kind = "konum" if s.section == "konumlar" else "sektor"
+            settings.get(s.section, {}).pop(s.key, None)
             save_settings(settings)
-            print(f"[AYAR] Kayıtlı {kind} '{key}' LinkedIn'de artık geçerli görünmüyor; kayıt silindi.")
-            criteria.notes.append(f"Kayıtlı {kind} kimliği ('{key}') eskimişti; silindi ve yeniden öğrenildi.")
-            record.setdefault("ayar_silindi", []).append([section, key])
-            await _learn_filter(llm, criteria, kind, criteria.phrases.get(kind) or key, record)
+            print(f"[AYAR] Kayıtlı {kind} '{s.key}' LinkedIn'de artık geçerli görünmüyor; kayıt silindi.")
+            criteria.notes.append(f"Kayıtlı {kind} kimliği ('{s.key}') eskimişti; silindi ve yeniden öğrenildi.")
+            record.setdefault("ayar_silindi", []).append([s.section, s.key])
+            await _learn_filter(llm, criteria, kind, s.phrase, record)
+        settle_sectors(criteria)
         finalize_keywords(criteria)
         record["arama"].update(filtreler=criteria.filters, kelime=criteria.keywords)
         if not criteria.filters and not criteria.keywords:
@@ -512,7 +520,8 @@ async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record:
         return
 
     await session.start()
-    pool = await _company_pool(llm, hedef, criteria, settings, record)
+    need = criteria.count if counted or not listing else min(criteria.count, int(settings.get("varsayilan_sirket_sayisi", 3)))
+    pool = await _company_pool(llm, hedef, criteria, settings, record, need, skip_following=not listing)
     if pool is None:
         return
     cards, code_ex, eleme = pool
@@ -521,11 +530,11 @@ async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record:
         sel = select_companies(cards, criteria, eleme, MAX_COMPANIES, code_ex, skip_following=False)
         notes = list(criteria.notes) + checked.notes
         if counted and len(sel.picked) < criteria.count:
-            notes.append(f"İlk sayfada ölçüte uyan {len(sel.picked)} şirket bulundu; arama genişletilmedi.")
+            notes.append(_few_companies(criteria, len(sel.picked)))
         record.update(status="listelendi" if sel.picked else "sonuc yok", liste=[card_record(c) for c in sel.picked],
                       elenenler=[[c.name, why] for c, why in sel.excluded])
         print(format_company_list(hedef.anlasilan, criteria.lines(), sel.picked, sel.excluded, sel.filtered_out, notes,
-                                  sel.outside, criteria.location_name))
+                                  sel.outside, criteria.location_name, criteria.search_line()))
         return
 
     left = DAILY_LIMITS["follow_company"] - _done_today("follow_company")
@@ -535,7 +544,7 @@ async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record:
     if not dry_run and left < criteria.count:
         notes.append(f"Bugün için {max(left, 0)} şirket takibi hakkı kaldı (sınır {DAILY_LIMITS['follow_company']}).")
     if len(sel.picked) < criteria.count:
-        notes.append(f"İlk sayfada ölçüte uyan {len(sel.picked)} şirket bulundu; arama genişletilmedi.")
+        notes.append(_few_companies(criteria, len(sel.picked)))
     record.update(secilenler=[card_record(c) for c in sel.picked], elenenler=[[c.name, why] for c, why in sel.excluded],
                   atlananlar=[c.name for c in sel.skipped_following], dropped=checked.dropped)
     show = lambda picked: print(format_criteria_plan(
@@ -582,15 +591,23 @@ async def _criteria_companies(llm, hedef, settings: dict, dry_run: bool, record:
     record["status"] = "durdu" if any(r.status == "durdu" for _, r in results) else "tamamlandi"
 
 
-async def _company_pool(llm, hedef, criteria, settings: dict, record: dict):
+def _few_companies(criteria, n: int) -> str:
+    return (f"İlk sayfada ölçüte uyan {n} şirket bulundu; arama genişletilmedi." if criteria.searches == 1 else
+            f"Bütün kademelerin ilk sayfalarında ölçüte uyan toplam {n} şirket bulundu.")
+
+
+async def _company_pool(llm, hedef, criteria, settings: dict, record: dict, need: int, skip_following: bool):
     """Olcute gore sirket adaylari (oturum acik olmali): ayarda olmayan konum/sektor -> filtre kutusu (Q31) ->
-    TEK filtreli arama (ilk sayfa) -> kodun ve modelin elemesi. Doner (kartlar, kod elemesi, model elemesi) ya da
-    None (record['status'] yazilir)."""
-    for kind in ("konum", "sektor"):
-        if kind in criteria.pending:
-            await _learn_filter(llm, criteria, kind, criteria.pending[kind], record)
+    filtreli arama (ilk sayfa) -> kodun ve modelin elemesi. Komut "en büyük" diyorsa ve merkezi uyan `need` sirket
+    cikmadiysa calisan siniri ayardaki kademelerle dusurulur (kademe basina bir arama, yeterli olunca durur).
+    Doner (kartlar, kod elemesi, model elemesi) ya da None (record['status'] yazilir)."""
+    if "konum" in criteria.pending:
+        await _learn_filter(llm, criteria, "konum", criteria.pending["konum"], record)
+    for phrase in list(criteria.pending.get("sektor", [])):
+        await _learn_filter(llm, criteria, "sektor", phrase, record)
+    settle_sectors(criteria)
     finalize_keywords(criteria)
-    record["arama"].update(filtreler=criteria.filters, kelime=criteria.keywords)
+    record["arama"].update(filtreler=dict(criteria.filters), kelime=criteria.keywords)
     if not criteria.filters and not criteria.keywords:
         record["status"] = "olcut yok"
         print("Konum filtresi bulunamadı ve başka ölçüt yok. Yer adıyla kelime araması yapılmaz (aynı adlı sayfalar "
@@ -598,20 +615,56 @@ async def _company_pool(llm, hedef, criteria, settings: dict, record: dict):
         return None
     for d in criteria.lines():
         print(f"  - {d}")
-    cards = await _search(llm, criteria, settings, record)
-    record["arama"]["kart_sayisi"] = len(cards)
+    size = settings.get("buyukluk", {}).get("buyuk") or {}
+    steps = size.get("kademeler", []) if "companySize" in criteria.filters and wants_biggest(record["task"]) else []
+    cards, code_ex, eleme, bands = [], {}, Eleme(), []
+
+    async def collect(step: dict | None):
+        found = await _search(llm, criteria, settings, record)
+        bands.append([step["ad"] if step else "", len(found)])
+        known = {c.url for c in cards}
+        new = [c for c in found if c.url not in known]
+        for i, c in enumerate(new, len(cards) + 1):         # numaralar kademeler arasinda tekil kalir
+            c.no, c.band, c.size = i, len(bands) - 1, step["ad"] if step else ""
+        cards.extend(new)
+        code = code_exclusions(new, criteria)       # alt sayfalar ve adi yalnizca arama ifadesi olanlar (Q33/Q36)
+        code_ex.update(code)
+        rest = [c for c in new if c.no not in code]
+        if rest:
+            sel, _ = await _structured(
+                llm, Eleme, ELEME_PROMPT,
+                f"Olcut: {hedef.anlasilan}\n" + "\n".join(criteria.lines()) +
+                f"\n<kartlar>\n{cards_for_model(rest)}\n</kartlar>", record)
+            asked = {c.no for c in rest}
+            eleme.elenenler += [e for e in (sel.elenenler if sel else []) if e.no in asked]
+
+    def enough() -> bool:
+        sel = select_companies(cards, criteria, eleme, MAX_COMPANIES, code_ex, skip_following, count=need)
+        return len(sel.picked) - len(sel.outside) >= need
+
+    await collect(size if steps else None)
+    codes = list(criteria.filters.get("companySize", []))
+    for step in steps:
+        if enough():
+            break
+        print(f"[ARAMA] {bands[-1][0]} ile yeterli şirket çıkmadı; {step['ad']} aranıyor ...")
+        criteria.filters["companySize"] = list(step["kodlar"])
+        criteria.described["buyukluk"] = f"Büyüklük filtresi: {step['ad']}"
+        await collect(step)
+        codes += step["kodlar"]
+    if len(bands) > 1:
+        criteria.searches = len(bands)
+        criteria.filters["companySize"] = codes
+        criteria.described["buyukluk"] = "Büyüklük (en büyükten başlayarak): " + " → ".join(f"{ad} ({n} kart)" for ad, n in bands)
+        criteria.notes.append(f"{bands[0][0]} ile {need} uygun şirket çıkmadı; çalışan sınırı kademeli düşürüldü "
+                              f"(son aranan: {bands[-1][0]}).")
+        record["arama"]["kademeler"] = bands
+    record["arama"].update(filtreler=dict(criteria.filters), kart_sayisi=len(cards))
     if not cards:
         record["status"] = "sonuc yok"
-        print("[SONUC YOK] Aramada şirket çıkmadı. Arama genişletilmedi.")
+        print("[SONUC YOK] Aramada şirket çıkmadı. " + (f"Çalışan sınırı {bands[-1][0]} kademesine kadar düşürüldü."
+                                                        if len(bands) > 1 else "Arama genişletilmedi."))
         return None
-    code_ex = code_exclusions(cards, criteria)      # alt sayfalar ve adi yalnizca arama ifadesi olanlar (Q33/Q36)
-    rest = [c for c in cards if c.no not in code_ex]
-    eleme = None
-    if rest:
-        eleme, _ = await _structured(
-            llm, Eleme, ELEME_PROMPT,
-            f"Olcut: {hedef.anlasilan}\n" + "\n".join(criteria.lines()) +
-            f"\n<kartlar>\n{cards_for_model(rest)}\n</kartlar>", record)
     return cards, code_ex, eleme
 
 
@@ -620,6 +673,7 @@ async def _company_pool(llm, hedef, criteria, settings: dict, record: dict):
 PERSON_TYPES = ("sirketten_kisi", "olcute_gore_sirketten_kisi", "olcute_gore_kisi")
 PERSON_STEPS = ("follow", "like", "connect", "message")     # planner.ORDER sirasiyla calisir
 MAX_SEARCHES_PER_COMPANY = 2                         # Q53
+MAX_EXTRA_COMPANIES = 5                              # kisi cikmayan sirketlerin yerine en fazla bu kadar yedek sirket denenir
 SHORT = {"follow": "Takip", "like": "Beğeni", "connect": "Bağlantı", "message": "Mesaj"}
 
 
@@ -694,16 +748,28 @@ def _title(card) -> str:
 
 
 async def _company_people(llm, company, settings: dict, queries, per: int, geo, loc_tokens, seen: set,
-                          record: dict, log: dict):
+                          record: dict, log: dict, place: str = ""):
     """Bir sirkette kisi bulma: kimlik (Q56) -> rol gruplari sirayla, en fazla 2 arama (Q53) -> kod eler (Q42/Q55)
-    -> model secer (Q41/Q49) -> kod denetler (bu aramada gorulen, elenmemis, tekrarsiz kart)."""
-    picked = []
+    -> model secer (Q41/Q49) -> kod denetler (bu aramada gorulen, elenmemis, tekrarsiz kart).
+    place dolu (konum SIRKETIN olcutu) ve kimse cikmadiysa ilk rol grubu bir kez de sehir filtresi olmadan aranir:
+    sirketin yoneticisi baska sehirde yasiyor olabilir."""
+    picked, judged = [], set()
     cid, cached = await company_id(session.page, company.url, settings)
     if not cid:
         log["notes"].append(f"{company.name}: şirket kimliği okunamadı; kişi araması yapılmadı.")
         return picked
     log["companies"].append([company.name, "kayıtlı" if cached else "sayfadan okundu"])
-    for q in queries[:MAX_SEARCHES_PER_COMPANY]:
+    attempts = [(q, False) for q in queries[:MAX_SEARCHES_PER_COMPANY]]
+    if place and (geo or loc_tokens):
+        attempts.append((queries[0], True))
+    for q, relaxed in attempts:
+        if relaxed:
+            if picked:
+                break                                        # sehirsiz deneme yalniz hic kimse cikmadiysa
+            geo = loc_tokens = None
+            log["excluded"] = [e for e in log["excluded"] if not (e[1] == company.name and e[2].startswith("konumu farklı"))]
+            print(f"[KESIF] {company.name}: {place} konumunda uygun kişi çıkmadı; şehir filtresi olmadan aranıyor ...")
+            log["notes"].append(f"{company.name}: {place} konumunda uygun kişi çıkmadı; şehir filtresi olmadan bir kez daha arandı.")
         try:
             cards = await search_people(session.page, q.query, cid, geo)
         except FilterChanged as e:
@@ -715,11 +781,16 @@ async def _company_people(llm, company, settings: dict, queries, per: int, geo, 
             if not cid:
                 return picked
             cards = await search_people(session.page, q.query, cid, geo)
-        log["searches"].append([company.name, q.name, q.query, len(cards)] + ([q.note] if q.note else []))
+        note = "; ".join(x for x in (q.note, "şehir filtresi olmadan" if relaxed else "") if x)
+        log["searches"].append([company.name, q.name, q.query, len(cards)] + ([note] if note else []))
+        if relaxed:
+            cards = [c for c in cards if c.url not in judged]       # ayni rol icin zaten degerlendirildi
         if not cards:
             continue
         need = per - len(picked)
         excluded = people_exclusions(cards, company.name, q.terms, loc_tokens)
+        if q is queries[0]:
+            judged |= {c.url for c in cards if not excluded.get(c.no, "").startswith("konumu farklı")}
         log["excluded"] += [(c, company.name, excluded[c.no]) for c in cards if c.no in excluded]
         rest = [c for c in cards if c.no not in excluded and c.url not in seen]
         if not rest:
@@ -738,7 +809,8 @@ async def _company_people(llm, company, settings: dict, queries, per: int, geo, 
         if len(picked) >= per:
             break
     if not picked:
-        log["notes"].append(f"{company.name}: istenen rolde kişi bulunamadı (yalnızca ilk sayfa; arama genişletilmedi).")
+        log["notes"].append(f"{company.name}: istenen rolde kişi bulunamadı (yalnızca ilk sayfa"
+                            + ("" if attempts[-1][1] else "; arama genişletilmedi") + ").")
     elif len(picked) < per and not log.get("open_ended"):
         log["notes"].append(_shortfall(per, picked, log, company.name))
     return picked
@@ -850,7 +922,7 @@ def _show_people_list(understood: str, criteria, companies: list, picked: list, 
     print("\n".join(lines + ["Yalnızca listelendi; hiçbir işlem yapılmadı.", "=" * 60]))
     record.update(status="listelendi" if picked else "sonuc yok",
                   liste=[{"sirket": p.company, "derece": p.card.degree, "unvan": _title(p.card)} for p in picked],
-                  aramalar=log.get("record_searches") or [s[1:4] for s in log["searches"]],
+                  aramalar=log.get("record_searches") or [s[1:] for s in log["searches"]],
                   sirketler=[name for name, _ in log["companies"]],
                   elenenler=[[co, why, _title(c)] for c, co, why in log["excluded"]],
                   secilmeyenler=[[co, _title(c)] for c, co in _unpicked(log, picked)],
@@ -909,12 +981,7 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
     if hedef.tur != "olcute_gore_sirketten_kisi":    # sirketsiz/adli sirkette yalnizca konum kullanilir
         if criteria.described.get("sektor") or criteria.pending.get("sektor") or criteria.filters.get("companySize"):
             notes.append("Sektör/büyüklük ölçütü kişi aramasında kullanılmadı.")
-        criteria.pending.pop("sektor", None)
-        for k in ("industryCompanyVertical", "companySize"):
-            criteria.filters.pop(k, None)
-        for k in ("sektor", "buyukluk", "kelime"):
-            criteria.described.pop(k, None)
-        criteria.words, criteria.keywords = [], ""
+        drop_company_filters(criteria)
     log = {"companies": [], "searches": [], "excluded": [], "unpicked": [], "notes": [], "open_ended": open_ended}
     seen, picked = set(), []
     record["kisi_arama"] = {"tur": hedef.tur, "rol": role or None, "ifadeler": [q.query for q in queries], "kisi": per}
@@ -931,18 +998,16 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
             record["status"] = "olcut yok"
             print("Komutta şirket ölçütü (konum, sektör, büyüklük ya da konu) bulunamadı.")
             return
-        pool = await _company_pool(llm, hedef, criteria, settings, record)
+        pool = await _company_pool(llm, hedef, criteria, settings, record, criteria.count, skip_following=False)
         if pool is None:
             return
         cards, code_ex, eleme = pool
-        sel = select_companies(cards, criteria, eleme, MAX_COMPANIES, code_ex, skip_following=False)
-        companies = sel.picked
+        sel = select_companies(cards, criteria, eleme, MAX_COMPANIES, code_ex, skip_following=False, count=MAX_COMPANIES)
+        companies = sel.picked                           # ilk criteria.count tanesi asil, sonrakiler yedek
         log["co_excluded"] = [(c.name, why) for c, why in sel.excluded]
         notes += criteria.notes
-        for c in sel.outside:
-            notes.append(f"{c.name}: merkezi {criteria.location_name} değil ({c.location or 'bilinmiyor'}).")
         if len(companies) < criteria.count:
-            notes.append(f"İlk sayfada ölçüte uyan {len(companies)} şirket bulundu; arama genişletilmedi.")
+            notes.append(_few_companies(criteria, len(companies)))
         if not companies:
             record["status"] = "sirket yok"
             print("[SONUC YOK] Ölçüte uyan şirket bulunamadı; kişi araması yapılmadı.")
@@ -975,7 +1040,23 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
         criteria.described["kisi_konum"] = f"Kişi araması da bu konumla: {criteria.location_name}"
     elif loc_tokens:
         criteria.described["kisi_konum"] = f"Konum: {criteria.location_name} (filtre yok; kişinin konum satırı kodla süzülür)"
-    if companies:
+    if hedef.tur == "olcute_gore_sirketten_kisi":
+        tried, hits = [], 0
+        for company in companies[:criteria.count + MAX_EXTRA_COMPANIES]:
+            if hits >= criteria.count:
+                break
+            if len(tried) >= criteria.count:
+                print(f"[KESIF] Kişi çıkmayan şirketin yerine sıradaki deneniyor: {company.name}")
+            tried.append(company)
+            got = await _company_people(llm, company, settings, queries, per, geo, loc_tokens, seen, record, log,
+                                        place=criteria.location_name)
+            picked, hits = picked + got, hits + bool(got)
+            if got and company in sel.outside:
+                notes.append(f"{company.name}: merkezi {criteria.location_name} değil ({company.location or 'bilinmiyor'}).")
+        if hits < criteria.count or len(tried) > criteria.count:
+            notes.append(f"{criteria.count} şirket hedeflendi; {len(tried)} şirkete bakıldı, {hits} tanesinde uygun kişi bulundu.")
+        companies = tried
+    elif companies:
         for company in companies:
             picked += await _company_people(llm, company, settings, queries, per, geo, loc_tokens, seen, record, log)
     else:
@@ -1000,11 +1081,13 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
         elif len(picked) < per and not open_ended:
             log["notes"].append(_shortfall(per, picked, log))
 
+    line = ROLE_SEARCH_LINE + (" (kişi çıkmazsa 1 de şehir filtresi olmadan)" if companies and geo and
+                               hedef.tur == "olcute_gore_sirketten_kisi" else "")
     if listing:
-        _show_people_list(hedef.anlasilan, criteria, companies, picked, log, notes, record)
+        _show_people_list(hedef.anlasilan, criteria, companies, picked, log, notes, record, line)
         return
     await _plan_and_run_people(llm, command, hedef.anlasilan, criteria, settings, picked, actions, log, dropped,
-                               notes, dry_run, record)
+                               notes, dry_run, record, line)
 
 
 async def _plan_and_run_people(llm, command: str, understood: str, criteria, settings: dict, picked: list,
@@ -1028,7 +1111,7 @@ async def _plan_and_run_people(llm, command: str, understood: str, criteria, set
     record.update(kisiler=[person_record(p.card) | {"adimlar": p.steps, "atlanan": p.dropped} for p in picked],
                   dropped=dropped,
                   elenen_kisi=len(log["excluded"]),
-                  aramalar=log.get("record_searches") or [s[1:4] for s in log["searches"]],
+                  aramalar=log.get("record_searches") or [s[1:] for s in log["searches"]],
                   sirketler=[name for name, _ in log["companies"]],
                   elenenler=[[co, why, _title(c)] for c, co, why in log["excluded"]],     # kisi adi yok, unvan var
                   secilmeyenler=[[co, _title(c)] for c, co in _unpicked(log, picked)],     # modelin secmedikleri
@@ -1167,12 +1250,7 @@ async def _named_people(llm, command: str, hedef, settings: dict, dry_run: bool,
     role = " ".join((hedef.rol or "").split())[:40]
     criteria = build_criteria(hedef, settings)
     criteria.listing = listing
-    criteria.pending.pop("sektor", None)                  # yalnizca konum kullanilir
-    for k in ("industryCompanyVertical", "companySize"):
-        criteria.filters.pop(k, None)
-    for k in ("sektor", "buyukluk", "kelime"):
-        criteria.described.pop(k, None)
-    criteria.words, criteria.keywords = [], ""
+    drop_company_filters(criteria)                        # yalnizca konum kullanilir
     has_loc = bool(criteria.filters.get("companyHqGeo") or criteria.pending.get("konum"))
     if not (company_name or has_loc or role):
         record["status"] = "ipucu yok"
