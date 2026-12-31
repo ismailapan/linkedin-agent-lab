@@ -57,7 +57,7 @@ from linkedin_agent.discovery import (MAX_COMPANIES, Eleme, FilterChanged, Hedef
                        select_companies, settings_for_prompt, settle_sectors, split_sectors, drop_company_filters, use_location, use_sector,
                        user_spelling, wants_biggest)
 from linkedin_agent.people import (MAX_NAME_MATCHES, MAX_PEOPLE, KisiSecimi, MesajTaslagi, PickedPerson, clean_person_name, company_id,
-                    forget_company_id, in_location, name_match, name_tokens, norm_profile, person_record, role_queries, search_people,
+                    forget_company_id, in_location, name_match, name_tokens, norm_profile, person_record, role_queries, search_people, split_roles,
                     term_in)
 from linkedin_agent.people import cards_for_model as people_for_model
 from linkedin_agent.people import code_exclusions as people_exclusions
@@ -788,7 +788,7 @@ async def _company_people(llm, company, settings: dict, queries, per: int, geo, 
         if not cards:
             continue
         need = per - len(picked)
-        excluded = people_exclusions(cards, company.name, q.terms, loc_tokens)
+        excluded = people_exclusions(cards, company.name, q.terms, loc_tokens, need_company=relaxed)
         if q is queries[0]:
             judged |= {c.url for c in cards if not excluded.get(c.no, "").startswith("konumu farklı")}
         log["excluded"] += [(c, company.name, excluded[c.no]) for c in cards if c.no in excluded]
@@ -943,7 +943,7 @@ async def _people_discovery(llm, command: str, hedef, settings: dict, dry_run: b
         for x in dropped + hedef.notlar:
             print(f"  - {x}")
         return
-    role = " ".join((hedef.rol or "").split())
+    role = " ya da ".join(split_roles(hedef.rol))
     if hedef.tur == "olcute_gore_kisi" and not role:
         record["status"] = "rol yok"
         print("Şirket belirtmeden kişi aramak için bir rol/unvan gerekli (örnek: \"Ankara'daki 3 Data Scientist\"). "
@@ -1247,7 +1247,7 @@ async def _named_people(llm, command: str, hedef, settings: dict, dry_run: bool,
     company_name = " ".join((hedef.sirket_adi or "").split())
     if len(company_name) > 80 or URL_RX.search(company_name):
         company_name = ""
-    role = " ".join((hedef.rol or "").split())[:40]
+    role = " ya da ".join(split_roles(hedef.rol))[:80]
     criteria = build_criteria(hedef, settings)
     criteria.listing = listing
     drop_company_filters(criteria)                        # yalnizca konum kullanilir

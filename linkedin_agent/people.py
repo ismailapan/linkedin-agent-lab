@@ -11,6 +11,7 @@ name_match     : adi verilen kisi icin kart adi eslesmesi (2026-12-24 isim denet
 import json
 import re
 from dataclasses import dataclass, field
+from itertools import zip_longest
 from urllib.parse import parse_qs, quote, urlsplit
 
 from pydantic import BaseModel, Field
@@ -204,20 +205,35 @@ def capped(name: str, terms: list[str]) -> RoleQuery:
     return RoleQuery(name, kept, or_query(kept), note)
 
 
+ROLE_SPLIT_RX = re.compile(r"\s*[|/]\s*|\s+(?:ya\s+da|veya|yahut)\s+", re.I)
+
+
+def split_roles(role: str | None) -> list[str]:
+    """'CEO ya da Yönetici' / 'CEO | Yönetici' -> ayri unvanlar (tekrarsiz). "benzer unvan" gibi parcalar atilir."""
+    parts = {}
+    for p in ROLE_SPLIT_RX.split(" ".join((role or "").split())):
+        p = p.strip(" ,;")[:40]
+        if p and not re.match(r"(benzer|diger)\b", _fold(p)):
+            parts.setdefault(_fold(p), p)
+    return list(parts.values())
+
+
 def role_queries(settings: dict, role: str | None, role_key: str | None, synonyms: list[str]) -> list[RoleQuery]:
-    """Komutta rol varsa: TEK ifade (rol + ayardaki ya da modelin <=3 esanlamlisi). Yoksa varsayilan rol gruplari
-    sirayla (Q53); agent sirket basina en fazla ilk ikisini arar."""
+    """Komutta rol varsa: TEK ifade (rol + ayardaki ya da modelin <=3 esanlamlisi). "Ya da" ile birden cok unvan varsa
+    once unvanlarin kendisi, sonra karsiliklari sirayla birer birer eklenir (sinir asilinca sondakiler atilir).
+    Rol yoksa varsayilan rol gruplari sirayla (Q53); agent sirket basina en fazla ilk ikisini arar."""
     groups = settings.get("roller", {})
-    if role and role.strip():
-        role = " ".join(role.split())[:40]
-        key = role_key if role_key in groups else next(
-            (k for k, g in groups.items() if _fold(role) in [_fold(k), _fold(g["ad"])] + [_fold(t) for t in g["terimler"]]), None)
-        if key:
-            g = groups[key]
-            terms = [role] + g["terimler"]       # ayardaki liste (Q44)
-        else:
-            terms = [role] + list(synonyms or [])[:3]   # listede yok: modelin onerdigi <=3 esanlamli
-        return [capped(role, terms)]
+    roles = split_roles(role)
+    if roles:
+        def group_of(r):
+            return next((k for k, g in groups.items()
+                         if _fold(r) in [_fold(k), _fold(g["ad"])] + [_fold(t) for t in g["terimler"]]), None)
+        keys = [role_key] if len(roles) == 1 and role_key in groups else [group_of(r) for r in roles]
+        lists = [groups[k]["terimler"] for k in dict.fromkeys(keys) if k]        # ayardaki liste (Q44)
+        if None in keys:
+            lists.append(list(synonyms or [])[:3])       # listede yok: modelin onerdigi <=3 esanlamli
+        terms = roles + [t for row in zip_longest(*lists) for t in row if t]
+        return [capped(" ya da ".join(roles), terms)]
     return [capped(groups[k]["ad"], groups[k]["terimler"]) for k in settings.get("varsayilan_roller", []) if k in groups]
 
 
@@ -321,12 +337,22 @@ def same_company(a: str, b: str) -> bool:
     return any("".join(words[:k]) == key for k in range(1, len(words) + 1))
 
 
+def names_company(card: PersonCard, company: str) -> bool:
+    """Kartin kendisi kisinin BUGUN bu sirkette oldugunu yaziyor mu: "Mevcut:" satiri ya da unvan satirinda sirket adinin
+    ilk iki kelimesi (ad tek kelimeyse o) yan yana geciyor."""
+    if card.current_company:
+        return same_company(company, card.current_company)
+    key, words = "".join(norm_name(company).split()[:2]), norm_name(card.headline).split()
+    return bool(key) and any("".join(words[i:j]) == key for i in range(len(words)) for j in range(i + 1, min(i + 4, len(words)) + 1))
+
+
 def code_exclusions(cards: list[PersonCard], company_name: str | None, terms: list[str],
-                    location_tokens: list[str] | None = None) -> dict[int, str]:
+                    location_tokens: list[str] | None = None, need_company: bool = False) -> dict[int, str]:
     """Modele gitmeden kodun eledikleri:
     - Q42: "Mevcut:" satiri BASKA bir sirketi gosteriyor (adlar sadelestirilerek karsilastirilir).
     - Q45/Q55: "Geçmiş:" satiri var ve unvan satirinda aranan rol YOK -> rol gecmiste.
-    - Konum filtresi kurulamadiysa (Q32 yedegi): konum satirinda istenen yer gecmiyor."""
+    - Konum filtresi kurulamadiysa (Q32 yedegi): konum satirinda istenen yer gecmiyor.
+    - need_company (sehir filtresi olmadan arandi): kartta o sirkette calistigi yazmiyor."""
     out = {}
     for c in cards:
         if company_name and c.current_company and not same_company(company_name, c.current_company):
@@ -335,6 +361,8 @@ def code_exclusions(cards: list[PersonCard], company_name: str | None, terms: li
             out[c.no] = "aranan rol geçmiş bir pozisyonda"
         elif location_tokens and not any(t and t in norm_name(c.location) for t in location_tokens):
             out[c.no] = f"konumu farklı ({c.location or 'yok'})"
+        elif need_company and company_name and not names_company(c, company_name):
+            out[c.no] = "şehir dışı aramada çıktı, kartında bu şirkette çalıştığı yazmıyor"
     return out
 
 

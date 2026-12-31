@@ -875,15 +875,29 @@ class Selection:
     filtered_out: list[CompanyCard]           # konum filtresi yokken merkez eslesmedigi icin atilanlar
 
 
+# Yalnizca bu kelimelerden olusan ad bir is tanimidir, sirket adi degil ("Import & Export", "Dış Ticaret"); boyle
+# sayfalara LinkedIn'de dunyanin her yerinden ilgisiz kisiler bagli gorunuyor.
+TRADE_WORDS = set("import export importer exporter ithalat ihracat ithalatci ihracatci toptan toptanci perakende satis "
+                  "ticaret trade trading wholesale retail sales business company companies sirket sirketi sirketler "
+                  "sirketleri firma firmasi genel general dis ic international uluslararasi ve and the of".split())
+
+
+def generic_name(name: str) -> bool:
+    words = norm_name(name).split()
+    return bool(words) and all(w in TRADE_WORDS for w in words)
+
+
 def code_exclusions(cards: list[CompanyCard], criteria: Criteria) -> dict[int, str]:
     """Modele sormadan kodun eledikleri: baska sirketin alt sayfasi (Q36), adi yalnizca arama kelimesi olan
-    sayfa (Q33). Bu kartlar modele gonderilmez."""
+    sayfa (Q33), adi yalnizca genel is tanimi olan sayfa ("import export"). Bu kartlar modele gonderilmez."""
     out = {}
     for c in cards:
         if c.parent:
             out[c.no] = f"{c.parent} sayfasının alt sayfası"
         elif norm_name(c.name) in criteria.generic:
             out[c.no] = f"adı yalnızca arama ifadesi ('{c.name}'), şirket sayfası gibi görünmüyor"
+        elif generic_name(c.name):
+            out[c.no] = f"adı yalnızca genel bir iş tanımı ('{c.name}'), belirli bir şirket değil"
     return out
 
 
